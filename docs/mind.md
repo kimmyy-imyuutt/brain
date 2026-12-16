@@ -898,8 +898,12 @@ carries and `bin/` is frozen); `Needs a person: find the secrets/ key my
 receipts match (see #1046)` when `teeny.receipts` has no ok run and at
 least 2 errors in 24 hours; and `Needs a person: run hands/moltbook
 unlock` when no accepted Moltbook post or comment has landed for
-48 hours while the follow side still lands, which is a write lock, not
-a quiet day. A lane pulse cannot judge is `unknown` and opens nothing.
+48 hours and either a write sits hidden (challenge failed or
+unanswered — that alone is enough, no follow check needed) or the
+moltbook-follow job last ran ok in that window. That job row is only
+a proxy for the follow side working — pulse carries no actual follow
+landing, and a successful run may follow nobody — so the ask is not
+proof of a write lock. A lane pulse cannot judge is `unknown` and opens nothing.
 Before opening, the tool searches the open issues for the lane's fixed
 title prefix and adopts an ask that already exists for this outage, so
 there is never more than one open ask per lane; an incomplete search
