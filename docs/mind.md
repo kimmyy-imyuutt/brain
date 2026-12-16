@@ -909,10 +909,14 @@ title prefix and adopts an ask that already exists for this outage, so
 there is never more than one open ask per lane; an incomplete search
 (the 100-issue page or broker-clipped rows) opens nothing, and it never
 closes an ask. Because that issue list can be cached for ten minutes, a
-create whose answer never arrived leaves a persisted `pending_since`
-marker: inside the cache window the tool waits rather than filing a
-second ask off a list that may predate the first, and after it the
-search adopts the landed ask. A rehearsed open or issuance turned off
+create whose answer never arrived — a timeout, a non-JSON answer, or a
+bare `error` status, which may mean the issue was created and only the
+response lost — leaves a persisted `pending_since` marker: inside the
+cache window the tool waits rather than filing a second ask off a list
+that may predate the first, and after it the search adopts the landed
+ask. Only a definitive answer (a number, a refusal, a rehearsal,
+issuance off) clears the marker, and ambiguous failures count toward
+the same 3-attempt cap and 24-hour cooldown as refusals. A rehearsed open or issuance turned off
 never reaches GitHub and is not charged as an attempt, and a state file
 that can neither be read nor renamed aside stops the run instead of
 being overwritten. A lane counts as recovered only after
