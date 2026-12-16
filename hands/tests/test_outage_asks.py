@@ -281,7 +281,7 @@ class OutageAsksTest(unittest.TestCase):
 
     def test_a_refused_open_issue_retries_then_gives_up_after_three(self):
         self.x_down()
-        self.set_answer("open", {"status": "error",
+        self.set_answer("open", {"status": "refused",
                                  "error": "daily cap reached"}, code=1)
         for attempt in (1, 2, 3):
             code, out, _ = self.run_tool()
@@ -410,7 +410,7 @@ class OutageAsksTest(unittest.TestCase):
 
     def test_ask_failed_retries_after_a_day(self):
         self.x_down()
-        self.set_answer("open", {"status": "error",
+        self.set_answer("open", {"status": "refused",
                                  "error": "daily cap reached"}, code=1)
         for _ in range(3):
             self.run_tool()
@@ -545,6 +545,68 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(len(self.open_calls()), 1)
         self.assertIsNone(self.state()["lanes"]["x"]["pending_since"])
 
+    def test_an_error_answer_keeps_the_pending_marker(self):
+        self.x_down()
+        # status="error" is ambiguous: the issue may have been created
+        # and only the POST response lost, so it must not clear the
+        # pending marker the way a definitive refusal does.
+        self.set_answer("open", {"status": "error",
+                                 "error": "broker lost the response"},
+                        code=1)
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.open_calls()), 1)
+        self.assertEqual(out["lanes"]["x"]["attempts"], 1)
+        self.assertIsNotNone(self.state()["lanes"]["x"]["pending_since"],
+                             "an error answer may hide a landed create")
+        self.assertTrue(any("may or may not" in e for e in out["errors"]))
+        # Inside the cache window no second create is filed off a list
+        # that may predate the first.
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.open_calls()), 1)
+        self.assertEqual(out["lanes"]["x"]["attempts"], 1)
+        # After the window the search reconciles: the landed ask is
+        # adopted and the marker clears, still no second create.
+        state = self.state()
+        state["lanes"]["x"]["pending_since"] = "2026-12-16T11:49:00Z"
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.set_answer("search", {"status": "ok", "issues": [
+            {"number": 2906, "state": "open", "user": "tiny-terminal",
+             "created_at": NOW,
+             "title": "Needs a person: top up the X API credits "
+                      "(X silent since 2026-12-16)"}]})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["issue"], 2906)
+        self.assertEqual(len(self.open_calls()), 1)
+        self.assertIsNone(self.state()["lanes"]["x"]["pending_since"])
+
+    def test_three_ambiguous_failures_enter_the_cooldown(self):
+        self.x_down()
+        # Every create times out: ambiguous, marker kept each time.
+        self.set_answer("open", {"status": "ok",
+                                 "result": {"number": 2901}}, sleep=2)
+        for attempt in (1, 2, 3):
+            code, out, _ = self.run_tool(OUTAGE_ASKS_TIMEOUT="0.2")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["lanes"]["x"]["attempts"], attempt)
+            self.assertIsNotNone(
+                self.state()["lanes"]["x"]["pending_since"])
+            # Age the marker past the cache window, as the next hourly
+            # run would find it, so the search may reconcile (it finds
+            # nothing) and a fresh create is allowed.
+            state = self.state()
+            state["lanes"]["x"]["pending_since"] = "2026-12-16T11:49:00Z"
+            (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed",
+                         "ambiguous failures count toward MAX_ATTEMPTS")
+        # The cooldown prevents a fourth create, and the marker is kept
+        # for reconciliation once it lifts.
+        code, out, _ = self.run_tool(OUTAGE_ASKS_TIMEOUT="0.2")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.open_calls()), 3)
+        self.assertIsNotNone(self.state()["lanes"]["x"]["pending_since"])
+
     def test_an_unreadable_state_is_quarantined_not_overwritten(self):
         self.x_down()
         # state.json as a directory: opening it as a file fails with an
@@ -581,7 +643,7 @@ class OutageAsksTest(unittest.TestCase):
 
     def test_a_down_run_after_ask_failed_resets_the_streak(self):
         self.x_down()
-        self.set_answer("open", {"status": "error",
+        self.set_answer("open", {"status": "refused",
                                  "error": "daily cap reached"}, code=1)
         for _ in range(3):
             self.run_tool()
