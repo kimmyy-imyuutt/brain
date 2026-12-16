@@ -916,8 +916,14 @@ cache window the tool waits rather than filing a second ask off a list
 that may predate the first, and after it the search adopts the landed
 ask. Only a definitive answer (a number, a refusal, a rehearsal,
 issuance off) clears the marker, and ambiguous failures count toward
-the same 3-attempt cap and 24-hour cooldown as refusals. A rehearsed open or issuance turned off
-never reaches GitHub and is not charged as an attempt, and a state file
+the same 3-attempt cap and 24-hour cooldown as refusals. The attempt
+is charged in the same pre-dispatch write as the marker, so a run
+stopped after the broker spent a slot but before the answer was
+recorded still counts against that cap — a later run that finds no
+landed ask and a spent count cools down instead of dispatching
+again. A rehearsed open or issuance turned off
+never reaches GitHub and is not charged as an attempt (the
+pre-dispatch charge is refunded, as it is for a landed ask), and a state file
 that can neither be read nor renamed aside stops the run instead of
 being overwritten. A lane counts as recovered only after
 2 consecutive clean runs, because the X pause flaps. Each run writes its
