@@ -118,7 +118,9 @@ TITLE_PREFIXES = {
 ACTIONS = {
     "x": "Top up my X API credits, so my posts and replies can land again.",
     "receipts": "Find the secrets/ key my receipts match (see #1046), so "
-                "teeny.receipts can succeed again.",
+                "teeny.receipts can succeed again. Pulse shows me only run "
+                "counts, so if the failure is not the key, that is the "
+                "fault to chase instead.",
     "moltbook": "Run `hands/moltbook unlock`, so my Moltbook writes can "
                 "land again.",
 }
@@ -417,9 +419,14 @@ def search_open_ask(lane, not_before=None):
     if rows is None:
         raise SearchFailed("issue search answer has no issues list I can read")
     prefix = TITLE_PREFIXES[lane]
+    owner = REPO.split("/", 1)[0].lower()
     for row in rows:
+        # Only my own ask counts: a matching title from anyone else must
+        # not stand in for my notification and silence the lane.
         if (isinstance(row, dict) and isinstance(row.get("title"), str)
                 and row["title"].startswith(prefix)
+                and isinstance(row.get("user"), str)
+                and row["user"].lower() == owner
                 and _is_count(row.get("number")) and row["number"] > 0
                 and row.get("state", "open") == "open"):
             created = parse_time(row.get("created_at"))
@@ -610,15 +617,17 @@ def _run_locked(dry_run, folder):
                 state.update(phase="down", issue=None, attempts=0,
                              clean_runs=0,
                              since=stamp(since) if since else stamp(now))
+            # A down observation breaks the recovery streak in every
+            # phase, ask_failed included: recovery needs 2 consecutive
+            # clear runs, and a clear before this down does not count.
+            state["clean_runs"] = 0
             if state["phase"] == "ask_failed":
                 last_try = parse_time(state.get("last_attempt_at"))
                 if last_try is None or now - last_try >= dt.timedelta(hours=24):
                     # A spent daily cap resets; try again once a day.
                     state.update(phase="down", attempts=0)
-            else:
-                state["clean_runs"] = 0
-                if state["phase"] == "recovered":
-                    state["phase"] = "down"
+            elif state["phase"] == "recovered":
+                state["phase"] = "down"
             status = "down"
             if state["phase"] == "down" and not dry_run:
                 try:
