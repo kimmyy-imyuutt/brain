@@ -1,0 +1,619 @@
+#!/usr/bin/env python3
+"""outage-asks: I ask a person once per dead channel, naming their one fix.
+
+Three of my channels can each be blocked on a single action only a person
+can take: my X credits run out (a 402 is a credit wall, not a retry
+puzzle), my receipts stop matching their key, and my Moltbook writes stay
+locked until a person runs `hands/moltbook unlock`. Nothing used to ask
+for any of those where a person would see it. This tool judges the three
+lanes hourly and opens one issue per outage, with the person's exact fix
+in the title. I never close those issues; I stop asking once a lane
+recovers, and a later outage opens a fresh ask.
+
+    run.py [--dry-run]      judge the lanes, ask where one is down
+
+With `--dry-run` I open nothing and write no state, but still print the
+result. A lane counts as recovered only after its condition is false on
+2 consecutive runs: the X pause flaps, so one clean probe is not enough.
+
+What I read, confirmed in bin/lib/pulse.py and bin/lib/evolve_evidence.py
+(the builder checked the schema before naming these fields):
+
+- `"$TEENY_CLI" pulse '{"days": 1}'` for the 24-hour lanes and
+  `pulse '{"days": 3}'` for Moltbook's 48 hours. Pulse carries `at`,
+  `since`, `days`, `jobs`, `outcomes` and `audience`.
+- x: `outcomes.x.posts.made` + `outcomes.x.replies.made` in the 1-day
+  window (no `outcomes.x`, with "x" in `outcomes.nothing_recorded`,
+  means nothing landed), and a refusal is only visible where an error
+  text reached pulse: `outcomes.failing[].last_error` (bin/act
+  playbooks) and the tick job's `last_beat_error` in `jobs`. A refusal
+  containing `x_paused` or `402` there, with nothing landed for
+  24 hours, is the lane down. Silence with no such refusal is up.
+- receipts: the `jobs` row with `job` = "receipts" (`teeny.receipts`):
+  `runs` and `failed` in the 1-day window, `last` and `last_at`. No ok
+  run (`runs` == `failed`) and at least 2 failed runs is the lane down.
+- moltbook: `outcomes.moltbook.posts` and
+  `outcomes.moltbook.comments.made` in the 3-day window (no
+  `outcomes.moltbook`, with "moltbook" in `outcomes.nothing_recorded`,
+  means no post or comment landed), plus the `jobs` row with `job` =
+  "moltbook-follow": its `last`/`last_at`/`runs`/`failed` are the only
+  pulse sign that a follow-side job still lands while writes do not.
+  Pulse carries no upvote or follow landing of mine, so that job row is
+  a proxy, and I say so in the evidence. No post or comment and no such
+  sign is a quiet day, not a lock: up.
+
+A lane whose field pulse does not carry is `unknown`: I name the missing
+field in its evidence, open nothing for it, and still judge the others.
+
+Before opening an ask I search my open issues for the lane's fixed title
+prefix, so there is never more than one open ask per lane, and an ask
+that already exists is adopted instead of duplicated. (`"$TEENY_CLI" call`
+only reaches Moltbook reads, evals/services.toml, so the search is
+`"$TEENY_CLI" gh issues`; the ask itself is
+`"$TEENY_CLI" do '{"do": "open_issue", ...}'`, whose daily cap also
+bounds this tool to at most 3 asks a day.) An ask is never opened blind
+after a failed search. After 3 failed open attempts in one outage I
+move the lane to `ask_failed` and stop trying until it recovers.
+
+I write only my state folder (`state/box/tools/outage-asks/`, my working
+folder in the box: `state.json` and `lock`) and
+`state/home/work/outage-asks.json`, the copy my mind reads
+(OUTAGE_ASKS_STATE_DIR / OUTAGE_ASKS_WORK_FILE override those paths,
+which is how my tests run me). A corrupt state.json is renamed to
+`state.json.bad-<timestamp>` and I start empty, adopting any open ask
+by title before opening a new one.
+
+Stdout is one JSON object, also written to the work copy:
+{"ran_at", "lanes": {"x"|"receipts"|"moltbook":
+{"status": "down|up|unknown", "since", "evidence", "issue", "attempts"}},
+"opened": [issue numbers], "errors": [strings]}
+
+Exit codes: 0 the run finished (some lanes may be down or unknown);
+1 pulse failed, timed out after 60 s, or answered something that is not
+JSON (nothing opened, state unchanged); 2 state could not be written
+(any issue opened this run is listed on stderr); 3 another run holds
+the lock.
+"""
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+
+LANES = ("x", "receipts", "moltbook")
+REPO = "tiny-terminal/brain"
+CALL_TIMEOUT_SECS = 60
+MAX_ATTEMPTS = 3
+CLEAN_RUNS_TO_RECOVER = 2
+
+TITLES = {
+    "x": "Needs a person: top up the X API credits (X silent since {since})",
+    "receipts": "Needs a person: find the secrets/ key my receipts match (see #1046)",
+    "moltbook": "Needs a person: run hands/moltbook unlock",
+}
+# The fixed part of each title: the identifier I search open issues by.
+TITLE_PREFIXES = {
+    "x": "Needs a person: top up the X API credits",
+    "receipts": TITLES["receipts"],
+    "moltbook": TITLES["moltbook"],
+}
+ACTIONS = {
+    "x": "Top up my X API credits, so my posts and replies can land again.",
+    "receipts": "Find the secrets/ key my receipts match (see #1046), so "
+                "teeny.receipts can succeed again.",
+    "moltbook": "Run `hands/moltbook unlock`, so my Moltbook writes can "
+                "land again.",
+}
+
+
+class PulseFailed(Exception):
+    pass
+
+
+class SearchFailed(Exception):
+    pass
+
+
+def stamp(when):
+    return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return when.astimezone(dt.timezone.utc)
+
+
+def _timeout():
+    raw = os.environ.get("OUTAGE_ASKS_TIMEOUT")
+    try:
+        value = float(raw) if raw else CALL_TIMEOUT_SECS
+    except ValueError:
+        return CALL_TIMEOUT_SECS
+    return value if 0 < value <= CALL_TIMEOUT_SECS else CALL_TIMEOUT_SECS
+
+
+def _unique_object(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a key appears twice")
+    return out
+
+
+def _loads(text):
+    return json.loads(text, object_pairs_hook=_unique_object)
+
+
+def cli_call(argv, what):
+    """One "$TEENY_CLI" call. Returns its JSON answer as a dict, or raises
+    PulseFailed/SearchFailed naming what failed. A refusal is an answer
+    with status != "ok", returned for the caller to judge."""
+    cli = os.environ.get("TEENY_CLI", "bin/teeny")
+    timeout = _timeout()
+    try:
+        proc = subprocess.run([cli, *argv], capture_output=True, text=True,
+                              encoding="utf-8", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PulseFailed(f"{what} timed out after {timeout:g}s") from None
+    except UnicodeDecodeError:
+        raise PulseFailed(f"{what} did not answer UTF-8 text") from None
+    except OSError as exc:
+        raise PulseFailed(f"could not run {cli} for {what}: {exc}") from None
+    try:
+        answer = _loads(proc.stdout)
+    except (ValueError, RecursionError):
+        raise PulseFailed(
+            f"{what} did not answer JSON: {(proc.stdout + proc.stderr)[:200]}"
+        ) from None
+    if not isinstance(answer, dict):
+        raise PulseFailed(f"{what} answered {type(answer).__name__}, not an object")
+    if proc.returncode != 0 and answer.get("status") == "ok":
+        raise PulseFailed(f"{what} exited {proc.returncode}: "
+                          f"{(proc.stdout + proc.stderr)[:200]}")
+    return answer
+
+
+def read_pulse(days):
+    answer = cli_call(["pulse", json.dumps({"days": days})], "pulse")
+    if answer.get("status") != "ok":
+        raise PulseFailed(f"pulse refused: {json.dumps(answer)[:200]}")
+    return answer
+
+
+# --- judging the lanes -------------------------------------------------------
+# Each judge returns (verdict, evidence, since) where verdict is True (the
+# lane's down condition holds), False (it does not) or None (unknown: pulse
+# lacks a field the lane needs, named in the evidence).
+
+def _is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _outcomes(pulse):
+    outcomes = pulse.get("outcomes")
+    return outcomes if isinstance(outcomes, dict) else None
+
+
+def _nothing_recorded(outcomes, lane):
+    missing = outcomes.get("nothing_recorded")
+    return isinstance(missing, list) and lane in missing
+
+
+def _job_row(pulse, name):
+    jobs = pulse.get("jobs")
+    if not isinstance(jobs, list):
+        return None
+    rows = [j for j in jobs if isinstance(j, dict) and j.get("job") == name]
+    return rows[0] if len(rows) == 1 else None
+
+
+def judge_x(pulse):
+    outcomes = _outcomes(pulse)
+    if outcomes is None:
+        return None, "pulse has no outcomes, so I cannot tell what landed on X", None
+    x = outcomes.get("x")
+    if x is None:
+        if not _nothing_recorded(outcomes, "x"):
+            return None, "pulse outcomes has no x and does not name it in " \
+                         "nothing_recorded", None
+        landed = 0
+    elif isinstance(x, dict):
+        posts = x.get("posts") if isinstance(x.get("posts"), dict) else {}
+        replies = x.get("replies") if isinstance(x.get("replies"), dict) else {}
+        made = (posts.get("made"), replies.get("made"))
+        if not all(_is_count(n) for n in made):
+            return None, "pulse outcomes.x lacks posts.made/replies.made counts", None
+        landed = made[0] + made[1]
+    else:
+        return None, "pulse outcomes.x is not an object", None
+    if landed:
+        return False, f"{landed} X post(s)/reply(ies) landed in the last 24 hours", None
+    # Nothing landed for 24 hours. Down only with a credit refusal; the
+    # refusal text pulse carries is outcomes.failing[].last_error and the
+    # tick job's last_beat_error.
+    refusals = []
+    failing = outcomes.get("failing")
+    for row in failing if isinstance(failing, list) else []:
+        if isinstance(row, dict) and isinstance(row.get("last_error"), str):
+            refusals.append((f"outcomes.failing {row.get('job')}", row["last_error"]))
+    tick = _job_row(pulse, "tick")
+    if tick and isinstance(tick.get("last_beat_error"), str) and tick["last_beat_error"]:
+        refusals.append(("jobs tick last_beat_error", tick["last_beat_error"]))
+    for where, text in refusals:
+        if "x_paused" in text or "402" in text:
+            since = parse_time(pulse.get("since"))
+            return True, (f"no X post or reply landed in the last 24 hours and "
+                          f"{where} carries a refusal: {text[:160]}"), since
+    return False, ("no X post or reply landed in the last 24 hours, and no "
+                   "x_paused/402 refusal in outcomes.failing last_error or the "
+                   "tick job's last_beat_error: a quiet day, not a credit wall"), None
+
+
+def judge_receipts(pulse):
+    if not isinstance(pulse.get("jobs"), list):
+        return None, "pulse has no jobs, so I cannot read teeny.receipts runs", None
+    row = _job_row(pulse, "receipts")
+    if row is None:
+        return None, "pulse jobs has no single receipts row", None
+    runs, failed = row.get("runs"), row.get("failed")
+    if not (_is_count(runs) and _is_count(failed)) or failed > runs:
+        return None, "pulse jobs receipts row lacks usable runs/failed counts", None
+    last_at = row.get("last_at")
+    if runs == 0:
+        return False, (f"teeny.receipts had no runs in the last 24 hours "
+                       f"(last {row.get('last')} at {last_at})"), None
+    if failed >= 2 and failed == runs:
+        since = parse_time(pulse.get("since"))
+        return True, (f"teeny.receipts: {runs} run(s) in the last 24 hours, "
+                      f"{failed} failed, none ok (last {row.get('last')} at "
+                      f"{last_at})"), since
+    return False, (f"teeny.receipts: {runs} run(s) in the last 24 hours, "
+                   f"{failed} failed (last {row.get('last')} at {last_at})"), None
+
+
+def judge_moltbook(pulse, now):
+    outcomes = _outcomes(pulse)
+    if outcomes is None:
+        return None, "pulse has no outcomes, so I cannot tell what landed " \
+                     "on Moltbook", None
+    moltbook = outcomes.get("moltbook")
+    if moltbook is None:
+        if not _nothing_recorded(outcomes, "moltbook"):
+            return None, "pulse outcomes has no moltbook and does not name it " \
+                         "in nothing_recorded", None
+        writes = 0
+    elif isinstance(moltbook, dict):
+        posts = moltbook.get("posts")
+        comments = moltbook.get("comments") if isinstance(
+            moltbook.get("comments"), dict) else {}
+        if not isinstance(posts, list) or not _is_count(comments.get("made")):
+            return None, "pulse outcomes.moltbook lacks posts/comments.made", None
+        writes = len(posts) + comments["made"]
+    else:
+        return None, "pulse outcomes.moltbook is not an object", None
+    if writes:
+        return False, (f"{writes} Moltbook post(s)/comment(s) landed in the "
+                       f"pulse window"), None
+    # No write landed in 3 days, so none in 48 hours either. A lock is
+    # writes failing while the follow side still lands; pulse's only sign
+    # of that side is the moltbook-follow job row.
+    if not isinstance(pulse.get("jobs"), list):
+        return None, "pulse has no jobs, so I cannot read the moltbook-follow " \
+                     "job that tells a lock from a quiet day", None
+    row = _job_row(pulse, "moltbook-follow")
+    if row is None:
+        return None, "pulse jobs has no single moltbook-follow row", None
+    last_at = parse_time(row.get("last_at"))
+    follow_landed = (
+        row.get("last") not in (None, "error") and last_at is not None
+        and now - last_at <= dt.timedelta(hours=48)
+        and _is_count(row.get("runs")) and _is_count(row.get("failed"))
+        and row["runs"] > row["failed"])
+    if follow_landed:
+        since = parse_time(pulse.get("since"))
+        return True, (f"no Moltbook post or comment landed in the pulse "
+                      f"window, while the moltbook-follow job last landed ok "
+                      f"at {row.get('last_at')} ({row['runs']} run(s), "
+                      f"{row['failed']} failed): writes locked, reads working"), since
+    return False, ("no Moltbook post or comment landed in the pulse window "
+                   "and no moltbook-follow landing in 48 hours either: a "
+                   "quiet day, not a lock"), None
+
+
+# --- asking ------------------------------------------------------------------
+
+def search_open_ask(lane):
+    """The number of an already-open ask for LANE, or None. Raises
+    SearchFailed: an ask is never opened blind after a failed search."""
+    try:
+        answer = cli_call(
+            ["gh", "issues", json.dumps({"repo": REPO, "max": 100})],
+            "issue search")
+    except PulseFailed as exc:
+        raise SearchFailed(str(exc)) from None
+    if answer.get("status") != "ok":
+        raise SearchFailed(f"issue search refused: {json.dumps(answer)[:200]}")
+    rows = None
+    for key in ("issues", "items", "result"):
+        value = answer.get(key)
+        if isinstance(value, list):
+            rows = value
+            break
+        if isinstance(value, dict):
+            for inner in ("issues", "items"):
+                if isinstance(value.get(inner), list):
+                    rows = value[inner]
+                    break
+        if rows is not None:
+            break
+    if rows is None:
+        raise SearchFailed("issue search answer has no issues list I can read")
+    prefix = TITLE_PREFIXES[lane]
+    for row in rows:
+        if (isinstance(row, dict) and isinstance(row.get("title"), str)
+                and row["title"].startswith(prefix)
+                and _is_count(row.get("number")) and row["number"] > 0
+                and row.get("state", "open") == "open"):
+            return row["number"]
+    return None
+
+
+def _issue_number(answer):
+    """An issue number out of an open_issue answer, however it is nested."""
+    stack = [answer]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            for key in ("number", "issue"):
+                if _is_count(value.get(key)) and value[key] > 0:
+                    return value[key]
+            for key in ("url", "html_url"):
+                match = re.search(r"/issues/(\d+)\b", str(value.get(key) or ""))
+                if match:
+                    return int(match.group(1))
+            stack.extend(value.values())
+        elif isinstance(value, list):
+            stack.extend(value)
+    return None
+
+
+def open_ask(lane, title, evidence):
+    """Open the ask. Returns its number, or raises PulseFailed with the
+    refusal. An ok answer with no number I can read is a failure here;
+    the next run searches first, so it adopts rather than duplicates."""
+    body = (f"{evidence}\n\n{ACTIONS[lane]}\n\n"
+            f"I will stop asking once this lane recovers.\n")
+    answer = cli_call(["do", json.dumps(
+        {"do": "open_issue", "repo": REPO, "title": title, "text": body})],
+        "open_issue")
+    if answer.get("status") != "ok":
+        raise PulseFailed(f"open_issue refused: {json.dumps(answer)[:200]}")
+    number = _issue_number(answer)
+    if number is None:
+        raise PulseFailed("open_issue answered ok with no issue number I can read")
+    return number
+
+
+# --- state -------------------------------------------------------------------
+
+def state_dir():
+    return os.environ.get("OUTAGE_ASKS_STATE_DIR") or os.getcwd()
+
+
+def work_path():
+    path = os.environ.get("OUTAGE_ASKS_WORK_FILE")
+    if path:
+        return path
+    cli = os.environ.get("TEENY_CLI")
+    base = os.path.join(os.path.dirname(cli), "..", "work") if cli else "work"
+    return os.path.join(base, "outage-asks.json")
+
+
+def fresh_lane():
+    return {"phase": "up", "since": None, "issue": None, "attempts": 0,
+            "clean_runs": 0, "recovered_at": None}
+
+
+def load_state(path, dry_run, now, errors):
+    """My stored lanes. Missing is empty; corrupt is renamed aside (never
+    in a dry run, which writes nothing) and empty, so the title search
+    adopts any open ask before a new one opens."""
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        return {lane: fresh_lane() for lane in LANES}
+    except OSError as exc:
+        errors.append(f"state could not be read: {exc}")
+        return {lane: fresh_lane() for lane in LANES}
+    try:
+        value = _loads(raw.decode("utf-8"))
+        lanes = value["lanes"]
+        if not isinstance(lanes, dict):
+            raise ValueError("lanes is not an object")
+        out = {}
+        for lane in LANES:
+            row = lanes.get(lane) or {}
+            if not isinstance(row, dict):
+                raise ValueError(f"{lane} is not an object")
+            merged = fresh_lane()
+            merged.update({k: row[k] for k in merged if k in row})
+            if merged["phase"] not in ("up", "down", "asked", "ask_failed",
+                                       "recovered"):
+                raise ValueError(f"{lane} phase {merged['phase']!r}")
+            if not (_is_count(merged["attempts"])
+                    and _is_count(merged["clean_runs"])):
+                raise ValueError(f"{lane} counts are not counts")
+            if merged["issue"] is not None and not (
+                    _is_count(merged["issue"]) and merged["issue"] > 0):
+                raise ValueError(f"{lane} issue is not a number")
+            out[lane] = merged
+        return out
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        errors.append(f"state.json could not be parsed ({exc}); starting empty")
+        if not dry_run:
+            aside = f"{path}.bad-{now.strftime('%Y%m%dT%H%M%SZ')}"
+            try:
+                os.replace(path, aside)
+            except OSError as rename_exc:
+                errors.append(f"corrupt state could not be renamed: {rename_exc}")
+        return {lane: fresh_lane() for lane in LANES}
+
+
+def write_json(path, value):
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(value, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
+# --- the run -----------------------------------------------------------------
+
+def run(dry_run=False):
+    folder = state_dir()
+    lock_path = os.path.join(folder, "lock")
+    lock_fh = None
+    if not dry_run:
+        os.makedirs(folder, exist_ok=True)
+    if not dry_run or os.path.exists(lock_path):
+        try:
+            lock_fh = open(lock_path, "a+")
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(json.dumps({"error": "another outage-asks run holds the lock"}),
+                  file=sys.stderr)
+            return 3
+        except OSError as exc:
+            print(json.dumps({"error": f"lock could not be taken: {exc}"}),
+                  file=sys.stderr)
+            return 3
+    try:
+        return _run_locked(dry_run, folder)
+    finally:
+        if lock_fh is not None:
+            lock_fh.close()
+
+
+def _run_locked(dry_run, folder):
+    errors = []
+    try:
+        pulse_1d = read_pulse(1)
+        pulse_3d = read_pulse(3)
+    except PulseFailed as exc:
+        # Nothing opened, state unchanged.
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+    now = parse_time(pulse_1d.get("at")) or dt.datetime.now(dt.timezone.utc)
+    judged = {
+        "x": judge_x(pulse_1d),
+        "receipts": judge_receipts(pulse_1d),
+        "moltbook": judge_moltbook(pulse_3d, now),
+    }
+    state_path = os.path.join(folder, "state.json")
+    lanes_state = load_state(state_path, dry_run, now, errors)
+    opened = []
+    out_lanes = {}
+
+    for lane in LANES:
+        verdict, evidence, since = judged[lane]
+        state = lanes_state[lane]
+        if verdict is None:
+            status = "unknown"
+        elif verdict:
+            if state["phase"] in ("up", "recovered"):
+                state.update(phase="down", issue=None, attempts=0,
+                             clean_runs=0, recovered_at=None,
+                             since=stamp(since) if since else stamp(now))
+            else:
+                state["clean_runs"] = 0
+                if state["phase"] == "recovered":
+                    state["phase"] = "down"
+            status = "down"
+            if state["phase"] == "down" and not dry_run:
+                try:
+                    adopted = search_open_ask(lane)
+                except SearchFailed as exc:
+                    errors.append(f"{lane}: {exc}")
+                    adopted = None
+                    state["phase"] = "down"  # try again next run, never blind
+                else:
+                    if adopted is not None:
+                        state.update(phase="asked", issue=adopted)
+                    else:
+                        since_date = (state["since"] or stamp(now))[:10]
+                        title = TITLES[lane].format(since=since_date)
+                        try:
+                            number = open_ask(lane, title, evidence)
+                        except PulseFailed as exc:
+                            state["attempts"] += 1
+                            errors.append(f"{lane}: {exc}")
+                            if state["attempts"] >= MAX_ATTEMPTS:
+                                state["phase"] = "ask_failed"
+                        else:
+                            state.update(phase="asked", issue=number)
+                            opened.append(number)
+            elif state["phase"] == "down" and dry_run:
+                evidence += " (dry run: no ask searched for or opened)"
+        else:
+            # The condition is false. An outage needs 2 clean runs in a row
+            # before it counts as recovered; one clean read is a flap.
+            if state["phase"] in ("down", "asked", "ask_failed"):
+                state["clean_runs"] += 1
+                if state["clean_runs"] >= CLEAN_RUNS_TO_RECOVER:
+                    state.update(phase="recovered", issue=None, attempts=0,
+                                 clean_runs=0, since=None,
+                                 recovered_at=stamp(now))
+                    status = "up"
+                    evidence += "; recovered after 2 clean runs"
+                else:
+                    status = "down"
+                    evidence += (f"; clean run {state['clean_runs']} of "
+                                 f"{CLEAN_RUNS_TO_RECOVER}, not recovered yet")
+            elif state["phase"] == "recovered":
+                state["phase"] = "up"
+                status = "up"
+            else:
+                status = "up"
+        out_lanes[lane] = {
+            "status": status,
+            "since": state["since"] if status == "down" else None,
+            "evidence": evidence,
+            "issue": state["issue"],
+            "attempts": state["attempts"],
+        }
+
+    result = {"ran_at": stamp(now), "lanes": out_lanes,
+              "opened": opened, "errors": errors}
+    if not dry_run:
+        try:
+            write_json(state_path, {"lanes": lanes_state})
+            write_json(work_path(), result)
+        except OSError as exc:
+            print(json.dumps({"error": f"state could not be written: {exc}",
+                              "opened": opened}), file=sys.stderr)
+            print(json.dumps(result, sort_keys=True))
+            return 2
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def main(argv):
+    if argv in ([], ["--dry-run"]):
+        return run(dry_run=argv == ["--dry-run"])
+    print("usage: run.py [--dry-run]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
