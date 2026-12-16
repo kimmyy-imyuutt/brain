@@ -908,7 +908,14 @@ Before opening, the tool searches the open issues for the lane's fixed
 title prefix and adopts an ask that already exists for this outage, so
 there is never more than one open ask per lane; an incomplete search
 (the 100-issue page or broker-clipped rows) opens nothing, and it never
-closes an ask. A lane counts as recovered only after
+closes an ask. Because that issue list can be cached for ten minutes, a
+create whose answer never arrived leaves a persisted `pending_since`
+marker: inside the cache window the tool waits rather than filing a
+second ask off a list that may predate the first, and after it the
+search adopts the landed ask. A rehearsed open or issuance turned off
+never reaches GitHub and is not charged as an attempt, and a state file
+that can neither be read nor renamed aside stops the run instead of
+being overwritten. A lane counts as recovered only after
 2 consecutive clean runs, because the X pause flaps. Each run writes its
 result to `state/home/work/outage-asks.json`, the copy the mind reads:
 per lane, `status` (`down`, `up` or `unknown`), `since`, `evidence`, the
