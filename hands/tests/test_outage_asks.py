@@ -1,0 +1,372 @@
+"""home/tools/outage-asks: I ask a person once per dead channel (issue #2887).
+
+Each test runs the tool as the box would, with a fake `$TEENY_CLI` whose
+`pulse`, `gh issues` and `do open_issue` answers the test puts in files.
+The pulse fixtures use only fields bin/lib/pulse.py really carries:
+`at`/`since`/`days`, `jobs` rows (job/last/last_at/runs/failed,
+last_beat_error), and `outcomes` (x.posts.made, x.replies.made,
+moltbook.posts, moltbook.comments.made, failing[].last_error,
+nothing_recorded)."""
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+TOOL = REPO / "home" / "tools" / "outage-asks" / "run.py"
+
+FAKE_CLI = """#!/usr/bin/env python3
+import json, os, sys, time
+d = os.environ["FAKE_DIR"]
+with open(os.path.join(d, "calls.jsonl"), "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+def answer(name):
+    code_path = os.path.join(d, name + ".code")
+    code = int(open(code_path).read()) if os.path.exists(code_path) else 0
+    sleep_path = os.path.join(d, name + ".sleep")
+    if os.path.exists(sleep_path):
+        time.sleep(float(open(sleep_path).read()))
+    sys.stdout.write(open(os.path.join(d, name + ".json")).read())
+    return code
+argv = sys.argv[1:]
+if argv[0] == "pulse":
+    days = json.loads(argv[1])["days"] if len(argv) > 1 else 1
+    sys.exit(answer(f"pulse{days}"))
+if argv[0] == "gh":
+    sys.exit(answer("search"))
+if argv[0] == "do":
+    sys.exit(answer("open"))
+sys.exit(9)
+"""
+
+NOW = "2026-12-16T12:00:00Z"
+SINCE_1D = "2026-12-15T12:00:00Z"
+SINCE_3D = "2026-12-13T12:00:00Z"
+
+
+def pulse(days=1, outcomes=None, jobs=None):
+    return {"status": "ok", "at": NOW,
+            "since": SINCE_1D if days == 1 else SINCE_3D, "days": days,
+            "outcomes": outcomes if outcomes is not None else {},
+            "jobs": jobs if jobs is not None else [], "audience": []}
+
+
+def up_outcomes():
+    return {"x": {"posts": {"made": 1}, "replies": {"made": 2}},
+            "moltbook": {"posts": [{"at": "2026-12-16", "status": "ok"}],
+                         "comments": {"made": 1}}}
+
+
+def up_jobs():
+    return [{"job": "receipts", "last": "ok", "last_at": NOW,
+             "runs": 1, "failed": 0},
+            {"job": "moltbook-follow", "last": "ok", "last_at": NOW,
+             "runs": 1, "failed": 0}]
+
+
+class OutageAsksTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        cli = self.dir / "bin" / "teeny"
+        cli.parent.mkdir()
+        cli.write_text(FAKE_CLI)
+        cli.chmod(0o755)
+        self.cli = cli
+        self.state_dir = self.dir / "state" / "box" / "tools" / "outage-asks"
+        self.work = self.dir / "state" / "home" / "work" / "outage-asks.json"
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(3, up_outcomes(), up_jobs()))
+        self.set_answer("search", {"status": "ok", "issues": []})
+        self.set_answer("open", {"status": "ok", "result": {"number": 2901}})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def set_answer(self, name, value, code=None, sleep=None):
+        (self.dir / f"{name}.json").write_text(
+            value if isinstance(value, str) else json.dumps(value))
+        for suffix, content in (("code", code), ("sleep", sleep)):
+            path = self.dir / f"{name}.{suffix}"
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(str(content))
+
+    def set_pulse(self, one_day, three_day=None):
+        self.set_answer("pulse1", one_day)
+        self.set_answer("pulse3", three_day if three_day is not None else one_day)
+
+    def env(self, **extra):
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "TEENY_CLI": str(self.cli), "FAKE_DIR": str(self.dir),
+               "OUTAGE_ASKS_STATE_DIR": str(self.state_dir),
+               "OUTAGE_ASKS_WORK_FILE": str(self.work)}
+        env.update(extra)
+        return env
+
+    def run_tool(self, *argv, **env):
+        proc = subprocess.run([sys.executable, "-I", str(TOOL), *argv],
+                              capture_output=True, text=True,
+                              env=self.env(**env), timeout=60, cwd=self.dir)
+        out = json.loads(proc.stdout) if proc.stdout.strip() else None
+        return proc.returncode, out, proc.stderr
+
+    def calls(self, verb=None):
+        path = self.dir / "calls.jsonl"
+        rows = [json.loads(l) for l in path.read_text().splitlines()] \
+            if path.exists() else []
+        return [r for r in rows if verb is None or r[0] == verb]
+
+    def open_calls(self):
+        return [json.loads(r[1]) for r in self.calls("do")]
+
+    def state(self):
+        return json.loads((self.state_dir / "state.json").read_text())
+
+    def x_down(self):
+        outcomes = up_outcomes()
+        del outcomes["x"]
+        outcomes["nothing_recorded"] = ["x"]
+        outcomes["failing"] = [{"job": "bin/act gm", "failed_runs": 3,
+                                "last_error": "402 x_paused: X API credits out"}]
+        self.set_pulse(pulse(1, outcomes, up_jobs()),
+                       pulse(3, up_outcomes(), up_jobs()))
+
+    # --- the three lanes ----------------------------------------------------
+
+    def test_x_silent_with_a_paused_refusal_opens_one_ask(self):
+        self.x_down()
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertEqual(out["opened"], [2901])
+        calls = self.open_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["do"], "open_issue")
+        self.assertEqual(calls[0]["repo"], "tiny-terminal/brain")
+        self.assertTrue(calls[0]["title"].startswith(
+            "Needs a person: top up the X API credits"), calls[0]["title"])
+        self.assertIn("x_paused", calls[0]["text"])
+        self.assertIn("I will stop asking once this lane recovers.",
+                      calls[0]["text"])
+        self.assertEqual(json.loads(self.work.read_text()), out)
+
+    def test_running_twice_on_the_same_down_fixture_opens_once(self):
+        self.x_down()
+        self.run_tool()
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertEqual(out["lanes"]["x"]["issue"], 2901)
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(len(self.open_calls()), 1)
+
+    def test_x_silent_without_a_refusal_is_up(self):
+        outcomes = up_outcomes()
+        del outcomes["x"]
+        outcomes["nothing_recorded"] = ["x"]
+        self.set_pulse(pulse(1, outcomes, up_jobs()),
+                       pulse(3, up_outcomes(), up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(self.open_calls(), [])
+
+    def test_receipts_with_no_ok_run_and_three_errors_opens_the_ask(self):
+        jobs = up_jobs()
+        jobs[0] = {"job": "receipts", "last": "error",
+                   "last_at": "2026-12-16T11:00:00Z", "runs": 3, "failed": 3}
+        self.set_pulse(pulse(1, up_outcomes(), jobs),
+                       pulse(3, up_outcomes(), up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["receipts"]["status"], "down")
+        calls = self.open_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["title"],
+                         "Needs a person: find the secrets/ key my receipts "
+                         "match (see #1046)")
+        self.assertIn("#1046", calls[0]["text"])
+
+    def test_moltbook_writes_locked_while_the_follow_side_lands(self):
+        outcomes = up_outcomes()
+        del outcomes["moltbook"]
+        outcomes["nothing_recorded"] = ["moltbook"]
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(3, outcomes, up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "down")
+        calls = self.open_calls()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["title"],
+                         "Needs a person: run hands/moltbook unlock")
+
+    def test_moltbook_where_nothing_landed_is_up(self):
+        outcomes = up_outcomes()
+        del outcomes["moltbook"]
+        outcomes["nothing_recorded"] = ["moltbook"]
+        jobs = up_jobs()
+        jobs[1] = {"job": "moltbook-follow", "last": "error",
+                   "last_at": "2026-12-10T12:00:00Z", "runs": 1, "failed": 1}
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(3, outcomes, jobs))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "up")
+        self.assertEqual(self.open_calls(), [])
+
+    # --- dry run and where I write -------------------------------------------
+
+    def test_dry_run_prints_the_json_and_writes_no_state(self):
+        self.x_down()
+        code, out, _ = self.run_tool("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertEqual(out["opened"], [])
+        self.assertEqual(self.open_calls(), [])
+        self.assertFalse(self.state_dir.exists())
+        self.assertFalse(self.work.exists())
+
+    def test_i_write_only_my_state_folder_and_the_work_copy(self):
+        self.x_down()
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        written = {str(p.relative_to(self.dir))
+                   for p in self.dir.rglob("*") if p.is_file()}
+        allowed = {"bin/teeny", "calls.jsonl", "pulse1.json", "pulse3.json",
+                   "search.json", "open.json",
+                   "state/box/tools/outage-asks/state.json",
+                   "state/box/tools/outage-asks/lock",
+                   "state/home/work/outage-asks.json"}
+        self.assertEqual(written, allowed)
+
+    # --- when things go wrong -------------------------------------------------
+
+    def test_pulse_nonzero_timeout_and_non_json_all_exit_1(self):
+        for setup in (
+                lambda: self.set_answer("pulse1", {"status": "error"}, code=1),
+                lambda: self.set_answer("pulse1", "not json"),
+                lambda: self.set_answer("pulse1", pulse(1), sleep=2)):
+            self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                           pulse(3, up_outcomes(), up_jobs()))
+            setup()
+            code, out, err = self.run_tool(OUTAGE_ASKS_TIMEOUT="0.2")
+            self.assertEqual(code, 1, (out, err))
+            self.assertEqual(self.open_calls(), [])
+            self.assertFalse((self.state_dir / "state.json").exists())
+
+    def test_a_lane_pulse_cannot_judge_is_unknown_and_opens_nothing(self):
+        # No jobs at all: receipts has no row to read. The other lanes are
+        # still judged.
+        self.set_pulse(pulse(1, up_outcomes(), None),
+                       pulse(3, up_outcomes(), up_jobs()))
+        # pulse() with jobs=None writes [], so drop the field by hand.
+        answer = pulse(1, up_outcomes(), up_jobs())
+        del answer["jobs"]
+        self.set_answer("pulse1", answer)
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["receipts"]["status"], "unknown")
+        self.assertIn("jobs", out["lanes"]["receipts"]["evidence"])
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(self.open_calls(), [])
+
+    def test_a_refused_open_issue_retries_then_gives_up_after_three(self):
+        self.x_down()
+        self.set_answer("open", {"status": "error",
+                                 "error": "daily cap reached"}, code=1)
+        for attempt in (1, 2, 3):
+            code, out, _ = self.run_tool()
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["lanes"]["x"]["status"], "down")
+            self.assertIsNone(out["lanes"]["x"]["issue"])
+            self.assertEqual(out["lanes"]["x"]["attempts"], attempt)
+            self.assertTrue(any("daily cap" in e for e in out["errors"]))
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.open_calls()), 3, "ask_failed stops trying")
+
+    def test_missing_and_corrupt_state_adopt_an_open_ask_instead(self):
+        self.x_down()
+        self.set_answer("search", {"status": "ok", "issues": [
+            {"number": 2877, "state": "open",
+             "title": "Needs a person: top up the X API credits "
+                      "(X silent since 2026-12-09)"}]})
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["x"]["issue"], 2877)
+        self.assertEqual(self.open_calls(), [])
+        # Corrupt state: renamed aside, started empty, ask adopted again.
+        (self.state_dir / "state.json").write_text("{not json")
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["x"]["issue"], 2877)
+        self.assertEqual(self.open_calls(), [])
+        asides = list(self.state_dir.glob("state.json.bad-*"))
+        self.assertEqual(len(asides), 1)
+        self.assertTrue(any("could not be parsed" in e for e in out["errors"]))
+
+    def test_a_failed_search_opens_nothing_blind(self):
+        self.x_down()
+        self.set_answer("search", {"status": "error", "error": "gh down"},
+                        code=1)
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertIsNone(out["lanes"]["x"]["issue"])
+        self.assertEqual(self.open_calls(), [])
+        self.assertTrue(any("search" in e for e in out["errors"]))
+        # Next run, search working again, the ask opens.
+        self.set_answer("search", {"status": "ok", "issues": []})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["opened"], [2901])
+
+    def test_a_second_run_while_the_lock_is_held_exits_3(self):
+        self.state_dir.mkdir(parents=True)
+        with open(self.state_dir / "lock", "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code, out, err = self.run_tool()
+        self.assertEqual(code, 3)
+        self.assertEqual(self.calls(), [], "a locked-out run reads nothing")
+        self.assertFalse((self.state_dir / "state.json").exists())
+
+    def test_a_flap_is_not_a_recovery_and_opens_no_second_ask(self):
+        self.x_down()
+        self.run_tool()
+        self.assertEqual(len(self.open_calls()), 1)
+        # One clean run: a probe cleared the pause.
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(3, up_outcomes(), up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertEqual(out["lanes"]["x"]["issue"], 2901)
+        # Down again an hour later: same outage, no second issue.
+        self.x_down()
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertEqual(out["lanes"]["x"]["issue"], 2901)
+        self.assertEqual(len(self.open_calls()), 1)
+        # Two clean runs in a row: recovered, and a fresh outage asks again.
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(3, up_outcomes(), up_jobs()))
+        self.run_tool()
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertIsNone(out["lanes"]["x"]["issue"])
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "recovered")
+        self.assertIsNotNone(self.state()["lanes"]["x"]["recovered_at"])
+        self.x_down()
+        self.set_answer("open", {"status": "ok", "result": {"number": 2902}})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["opened"], [2902])
+
+
+if __name__ == "__main__":
+    unittest.main()
