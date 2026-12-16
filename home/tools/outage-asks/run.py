@@ -69,7 +69,10 @@ an ask is never opened blind after a failed or incomplete search. The
 issue list itself can be cached for ten minutes (hands/gh), so a list
 read just after an interrupted create may predate the ask it should
 reconcile: before opening I persist a `pending_since` marker, cleared
-only by a definitive answer (a number, a refusal, a rehearsal). While
+only by a definitive answer (a number, a refusal, a rehearsal, or
+issuance off). An `error` answer is not definitive: the create may have
+landed and only its response been lost, so the marker stays for the
+search to reconcile. While
 that marker is younger than the cache lifetime and no ask is found, I
 wait instead of risking a duplicate; after it, the search adopts the
 ask if the create landed. After 3 failed open attempts in one outage I
@@ -148,8 +151,9 @@ class SearchFailed(Exception):
 
 
 class AskRefused(PulseFailed):
-    """A definitive refusal: GitHub was asked (or the cap said no) and
-    no ask was created, so the pending marker can clear."""
+    """A definitive refusal: the broker said no before creating anything,
+    so the pending marker can clear. A bare `error` answer is not this:
+    it can also mean the create landed and its response was lost."""
 
 
 class AskNotSent(PulseFailed):
@@ -502,6 +506,14 @@ def open_ask(lane, title, evidence):
         if "open_issue is off" in json.dumps(answer):
             raise AskNotSent("open_issue is off (MIND_ISSUES_PER_DAY); "
                              "nothing was sent to GitHub")
+        if answer.get("status") == "error":
+            # Ambiguous, like a timeout: the issue may have been created
+            # and only the POST response lost. Raising PulseFailed (not
+            # AskRefused) keeps the pending marker, so the next run waits
+            # out the list cache and adopts instead of duplicating.
+            raise PulseFailed(
+                f"open_issue answered error, so the ask may or may not "
+                f"have been created: {json.dumps(answer)[:200]}")
         raise AskRefused(f"open_issue refused: {json.dumps(answer)[:200]}")
     number = _issue_number(answer)
     if number is None:
@@ -743,10 +755,18 @@ def _run_locked(dry_run, folder):
                             except PulseFailed as exc:
                                 # Ambiguous: the create may have landed.
                                 # Keep the marker so the next run waits
-                                # out the list cache, then adopts.
+                                # out the list cache, then adopts. The
+                                # attempt still counts toward MAX_ATTEMPTS:
+                                # three ambiguous failures in a row enter
+                                # the same 24-hour ask_failed cooldown as
+                                # refusals (marker kept for reconciliation
+                                # once it lifts), instead of a fourth
+                                # create an hour later.
                                 state["attempts"] += 1
                                 state["last_attempt_at"] = stamp(now)
                                 errors.append(f"{lane}: {exc}")
+                                if state["attempts"] >= MAX_ATTEMPTS:
+                                    state["phase"] = "ask_failed"
                             else:
                                 state.update(phase="asked", issue=number,
                                              pending_since=None)
