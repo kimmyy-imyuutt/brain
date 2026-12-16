@@ -481,6 +481,104 @@ class OutageAsksTest(unittest.TestCase):
                          "only my own ask is adopted; a stranger's "
                          "matching title does not silence the lane")
 
+    def test_a_rehearsed_open_is_not_charged_as_an_attempt(self):
+        self.x_down()
+        self.set_answer("open", {"status": "ok", "result": {
+            "dry_run": True, "would_open_issue": "tiny-terminal/brain"}})
+        for _ in range(3):
+            code, out, _ = self.run_tool()
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["lanes"]["x"]["attempts"], 0)
+            self.assertEqual(out["opened"], [])
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "down",
+                         "a rehearsal never reaches GitHub, so three of "
+                         "them are not ask_failed")
+        self.assertTrue(any("rehearsed" in e for e in out["errors"]))
+        # Live issuance then opens at once, no 24-hour wait.
+        self.set_answer("open", {"status": "ok", "result": {"number": 2901}})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["opened"], [2901])
+
+    def test_issuance_off_is_not_charged_as_an_attempt(self):
+        self.x_down()
+        self.set_answer("open", {"status": "refused", "error":
+                                 "open_issue is off (MIND_ISSUES_PER_DAY "
+                                 "in secrets/teeny.env)"}, code=1)
+        for _ in range(3):
+            code, out, _ = self.run_tool()
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out["lanes"]["x"]["attempts"], 0)
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "down")
+        self.set_answer("open", {"status": "ok", "result": {"number": 2901}})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["opened"], [2901],
+                         "enabling issuance takes effect on the next run")
+
+    def test_an_unacknowledged_create_waits_out_the_issue_list_cache(self):
+        self.x_down()
+        # The create answers ok with no number I can read: it may have
+        # landed, and the issue list can be cached from before it.
+        self.set_answer("open", {"status": "ok", "result": {}})
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.open_calls()), 1)
+        self.assertIsNotNone(self.state()["lanes"]["x"]["pending_since"])
+        # A manual rerun inside the cache window must not file a second
+        # ask off a list that may predate the first.
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.open_calls()), 1)
+        self.assertTrue(any("cached for ten minutes" in e
+                            for e in out["errors"]))
+        # Once the marker is older than the cache, the search reconciles:
+        # the landed ask is adopted, still no second create.
+        state = self.state()
+        state["lanes"]["x"]["pending_since"] = "2026-12-16T11:49:00Z"
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.set_answer("search", {"status": "ok", "issues": [
+            {"number": 2905, "state": "open", "user": "tiny-terminal",
+             "created_at": NOW,
+             "title": "Needs a person: top up the X API credits "
+                      "(X silent since 2026-12-16)"}]})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["issue"], 2905)
+        self.assertEqual(len(self.open_calls()), 1)
+        self.assertIsNone(self.state()["lanes"]["x"]["pending_since"])
+
+    def test_an_unreadable_state_is_quarantined_not_overwritten(self):
+        self.x_down()
+        # state.json as a directory: opening it as a file fails with an
+        # OSError that is not FileNotFoundError (a permission bit would
+        # not stop a root test runner, so this is the portable shape).
+        inner = self.state_dir / "state.json" / "inner"
+        inner.parent.mkdir(parents=True)
+        inner.write_text("history")
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        asides = list(self.state_dir.glob("state.json.bad-*"))
+        self.assertEqual(len(asides), 1)
+        self.assertEqual((asides[0] / "inner").read_text(), "history",
+                         "the unreadable original is preserved aside")
+        self.assertTrue(any("could not be read" in e for e in out["errors"]))
+        self.assertEqual(out["opened"], [2901])
+
+    def test_state_that_cannot_be_preserved_stops_the_run(self):
+        self.x_down()
+        # state.json is a directory (unreadable as a file) and the
+        # quarantine target already exists non-empty, so it cannot be
+        # renamed aside: the run must stop, not overwrite it.
+        inner = self.state_dir / "state.json" / "inner"
+        inner.parent.mkdir(parents=True)
+        inner.write_text("history")
+        aside_inner = (self.state_dir / "state.json.bad-20261216T120000Z"
+                       / "inner")
+        aside_inner.parent.mkdir(parents=True)
+        aside_inner.write_text("older")
+        code, out, err = self.run_tool()
+        self.assertEqual(code, 2, err)
+        self.assertEqual(self.open_calls(), [])
+        self.assertEqual(inner.read_text(), "history")
+
     def test_a_down_run_after_ask_failed_resets_the_streak(self):
         self.x_down()
         self.set_answer("open", {"status": "error",
