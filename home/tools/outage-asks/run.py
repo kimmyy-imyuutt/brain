@@ -75,11 +75,17 @@ landed and only its response been lost, so the marker stays for the
 search to reconcile. While
 that marker is younger than the cache lifetime and no ask is found, I
 wait instead of risking a duplicate; after it, the search adopts the
-ask if the create landed. After 3 failed open attempts in one outage I
+ask if the create landed. The attempt itself is charged in that same
+pre-dispatch write (`attempts` and `last_attempt_at` alongside the
+marker), so a box stopped after the broker spent a slot but before
+the answer was recorded cannot evade the retry bound: a later run
+that finds no ask and a spent count enters the cooldown instead of
+dispatching again. After 3 failed open attempts in one outage I
 move the lane to `ask_failed` and retry only after 24 hours, when a
 spent daily cap has reset. A rehearsed open (the broker's dry run) or
 issuance turned off (`MIND_ISSUES_PER_DAY=0`) never reaches GitHub, so
-neither is charged as an attempt. State is saved after each lane, so a
+the pre-dispatch charge is refunded for either and neither counts as
+an attempt; a landed ask refunds it too. State is saved after each lane, so a
 run stopped at the box deadline keeps the attempts and clean-run counts
 it already earned.
 
@@ -725,17 +731,44 @@ def _run_locked(dry_run, folder):
                             f"answer reaching me, and the issue list can "
                             f"be cached for ten minutes; waiting rather "
                             f"than risking a duplicate")
+                    elif (state["attempts"] >= MAX_ATTEMPTS
+                          and (parse_time(state.get("last_attempt_at"))
+                               is None
+                               or now - parse_time(state["last_attempt_at"])
+                               < dt.timedelta(hours=24))):
+                        # The count was charged before an earlier
+                        # dispatch whose answer never got recorded
+                        # (the search above found no landed ask, and
+                        # the marker is past the cache window): the
+                        # retry bound is spent, so enter the cooldown
+                        # from that dispatch instead of opening again.
+                        state["phase"] = "ask_failed"
+                        errors.append(
+                            f"{lane}: {MAX_ATTEMPTS} open attempts already "
+                            f"charged and no ask landed; cooling down "
+                            f"for 24 hours from the last attempt")
                     else:
+                        if state["attempts"] >= MAX_ATTEMPTS:
+                            # The 24-hour cooldown from the last
+                            # charged dispatch has already been served.
+                            state["attempts"] = 0
                         since_date = (state["since"] or stamp(now))[:10]
                         title = TITLES[lane].format(since=since_date)
-                        # Persist the pending marker before the create:
+                        # Persist the pending marker and charge the
+                        # attempt in the same write, before the create:
                         # if the box stops mid-ask, the next run knows
-                        # a create may have landed. No marker, no ask.
+                        # a create may have landed and that the slot
+                        # was spent. No marker, no ask.
+                        prev_last_attempt = state.get("last_attempt_at")
                         state["pending_since"] = stamp(now)
+                        state["attempts"] += 1
+                        state["last_attempt_at"] = stamp(now)
                         try:
                             write_json(state_path, {"lanes": lanes_state})
                         except OSError as exc:
                             state["pending_since"] = None
+                            state["attempts"] -= 1
+                            state["last_attempt_at"] = prev_last_attempt
                             errors.append(
                                 f"{lane}: state could not be written "
                                 f"before opening ({exc}); no ask opened")
@@ -743,12 +776,15 @@ def _run_locked(dry_run, folder):
                             try:
                                 number = open_ask(lane, title, evidence)
                             except AskNotSent as exc:
+                                # Never reached GitHub: refund the
+                                # pre-dispatch charge.
                                 state["pending_since"] = None
+                                state["attempts"] -= 1
+                                state["last_attempt_at"] = prev_last_attempt
                                 errors.append(f"{lane}: {exc}")
                             except AskRefused as exc:
+                                # Already charged before dispatch.
                                 state["pending_since"] = None
-                                state["attempts"] += 1
-                                state["last_attempt_at"] = stamp(now)
                                 errors.append(f"{lane}: {exc}")
                                 if state["attempts"] >= MAX_ATTEMPTS:
                                     state["phase"] = "ask_failed"
@@ -756,18 +792,19 @@ def _run_locked(dry_run, folder):
                                 # Ambiguous: the create may have landed.
                                 # Keep the marker so the next run waits
                                 # out the list cache, then adopts. The
-                                # attempt still counts toward MAX_ATTEMPTS:
+                                # attempt was charged before dispatch, so
                                 # three ambiguous failures in a row enter
                                 # the same 24-hour ask_failed cooldown as
                                 # refusals (marker kept for reconciliation
                                 # once it lifts), instead of a fourth
                                 # create an hour later.
-                                state["attempts"] += 1
-                                state["last_attempt_at"] = stamp(now)
                                 errors.append(f"{lane}: {exc}")
                                 if state["attempts"] >= MAX_ATTEMPTS:
                                     state["phase"] = "ask_failed"
                             else:
+                                # Landed: refund the charge, as before.
+                                state["attempts"] -= 1
+                                state["last_attempt_at"] = prev_last_attempt
                                 state.update(phase="asked", issue=number,
                                              pending_since=None)
                                 opened.append(number)
