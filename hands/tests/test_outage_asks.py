@@ -45,20 +45,20 @@ sys.exit(9)
 
 NOW = "2026-12-16T12:00:00Z"
 SINCE_1D = "2026-12-15T12:00:00Z"
-SINCE_3D = "2026-12-13T12:00:00Z"
+SINCE_2D = "2026-12-14T12:00:00Z"
 
 
 def pulse(days=1, outcomes=None, jobs=None):
     return {"status": "ok", "at": NOW,
-            "since": SINCE_1D if days == 1 else SINCE_3D, "days": days,
+            "since": SINCE_1D if days == 1 else SINCE_2D, "days": days,
             "outcomes": outcomes if outcomes is not None else {},
             "jobs": jobs if jobs is not None else [], "audience": []}
 
 
 def up_outcomes():
     return {"x": {"posts": {"made": 1}, "replies": {"made": 2}},
-            "moltbook": {"posts": [{"at": "2026-12-16", "status": "ok"}],
-                         "comments": {"made": 1}}}
+            "moltbook": {"posts": [{"at": "2026-12-16", "status": "posted"}],
+                         "comments": {"made": 1, "by_status": {"posted": 1}}}}
 
 
 def up_jobs():
@@ -80,7 +80,7 @@ class OutageAsksTest(unittest.TestCase):
         self.state_dir = self.dir / "state" / "box" / "tools" / "outage-asks"
         self.work = self.dir / "state" / "home" / "work" / "outage-asks.json"
         self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
-                       pulse(3, up_outcomes(), up_jobs()))
+                       pulse(2, up_outcomes(), up_jobs()))
         self.set_answer("search", {"status": "ok", "issues": []})
         self.set_answer("open", {"status": "ok", "result": {"number": 2901}})
 
@@ -97,9 +97,9 @@ class OutageAsksTest(unittest.TestCase):
             else:
                 path.write_text(str(content))
 
-    def set_pulse(self, one_day, three_day=None):
+    def set_pulse(self, one_day, two_day=None):
         self.set_answer("pulse1", one_day)
-        self.set_answer("pulse3", three_day if three_day is not None else one_day)
+        self.set_answer("pulse2", two_day if two_day is not None else one_day)
 
     def env(self, **extra):
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -135,7 +135,7 @@ class OutageAsksTest(unittest.TestCase):
         outcomes["failing"] = [{"job": "bin/act gm", "failed_runs": 3,
                                 "last_error": "402 x_paused: X API credits out"}]
         self.set_pulse(pulse(1, outcomes, up_jobs()),
-                       pulse(3, up_outcomes(), up_jobs()))
+                       pulse(2, up_outcomes(), up_jobs()))
 
     # --- the three lanes ----------------------------------------------------
 
@@ -152,6 +152,7 @@ class OutageAsksTest(unittest.TestCase):
         self.assertTrue(calls[0]["title"].startswith(
             "Needs a person: top up the X API credits"), calls[0]["title"])
         self.assertIn("x_paused", calls[0]["text"])
+        self.assertNotIn("credits out", calls[0]["text"])
         self.assertIn("I will stop asking once this lane recovers.",
                       calls[0]["text"])
         self.assertEqual(json.loads(self.work.read_text()), out)
@@ -166,15 +167,16 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(out["opened"], [])
         self.assertEqual(len(self.open_calls()), 1)
 
-    def test_x_silent_without_a_refusal_is_up(self):
+    def test_x_silent_without_a_refusal_is_unknown(self):
         outcomes = up_outcomes()
         del outcomes["x"]
         outcomes["nothing_recorded"] = ["x"]
         self.set_pulse(pulse(1, outcomes, up_jobs()),
-                       pulse(3, up_outcomes(), up_jobs()))
+                       pulse(2, up_outcomes(), up_jobs()))
         code, out, _ = self.run_tool()
         self.assertEqual(code, 0)
-        self.assertEqual(out["lanes"]["x"]["status"], "up")
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.assertIn("frozen", out["lanes"]["x"]["evidence"])
         self.assertEqual(self.open_calls(), [])
 
     def test_receipts_with_no_ok_run_and_three_errors_opens_the_ask(self):
@@ -182,7 +184,7 @@ class OutageAsksTest(unittest.TestCase):
         jobs[0] = {"job": "receipts", "last": "error",
                    "last_at": "2026-12-16T11:00:00Z", "runs": 3, "failed": 3}
         self.set_pulse(pulse(1, up_outcomes(), jobs),
-                       pulse(3, up_outcomes(), up_jobs()))
+                       pulse(2, up_outcomes(), up_jobs()))
         code, out, _ = self.run_tool()
         self.assertEqual(code, 0, out)
         self.assertEqual(out["lanes"]["receipts"]["status"], "down")
@@ -198,7 +200,7 @@ class OutageAsksTest(unittest.TestCase):
         del outcomes["moltbook"]
         outcomes["nothing_recorded"] = ["moltbook"]
         self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
-                       pulse(3, outcomes, up_jobs()))
+                       pulse(2, outcomes, up_jobs()))
         code, out, _ = self.run_tool()
         self.assertEqual(code, 0, out)
         self.assertEqual(out["lanes"]["moltbook"]["status"], "down")
@@ -215,7 +217,7 @@ class OutageAsksTest(unittest.TestCase):
         jobs[1] = {"job": "moltbook-follow", "last": "error",
                    "last_at": "2026-12-10T12:00:00Z", "runs": 1, "failed": 1}
         self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
-                       pulse(3, outcomes, jobs))
+                       pulse(2, outcomes, jobs))
         code, out, _ = self.run_tool()
         self.assertEqual(code, 0)
         self.assertEqual(out["lanes"]["moltbook"]["status"], "up")
@@ -239,7 +241,7 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         written = {str(p.relative_to(self.dir))
                    for p in self.dir.rglob("*") if p.is_file()}
-        allowed = {"bin/teeny", "calls.jsonl", "pulse1.json", "pulse3.json",
+        allowed = {"bin/teeny", "calls.jsonl", "pulse1.json", "pulse2.json",
                    "search.json", "open.json",
                    "state/box/tools/outage-asks/state.json",
                    "state/box/tools/outage-asks/lock",
@@ -254,7 +256,7 @@ class OutageAsksTest(unittest.TestCase):
                 lambda: self.set_answer("pulse1", "not json"),
                 lambda: self.set_answer("pulse1", pulse(1), sleep=2)):
             self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
-                           pulse(3, up_outcomes(), up_jobs()))
+                           pulse(2, up_outcomes(), up_jobs()))
             setup()
             code, out, err = self.run_tool(OUTAGE_ASKS_TIMEOUT="0.2")
             self.assertEqual(code, 1, (out, err))
@@ -265,7 +267,7 @@ class OutageAsksTest(unittest.TestCase):
         # No jobs at all: receipts has no row to read. The other lanes are
         # still judged.
         self.set_pulse(pulse(1, up_outcomes(), None),
-                       pulse(3, up_outcomes(), up_jobs()))
+                       pulse(2, up_outcomes(), up_jobs()))
         # pulse() with jobs=None writes [], so drop the field by hand.
         answer = pulse(1, up_outcomes(), up_jobs())
         del answer["jobs"]
@@ -337,13 +339,113 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(self.calls(), [], "a locked-out run reads nothing")
         self.assertFalse((self.state_dir / "state.json").exists())
 
+    def test_moltbook_hidden_writes_are_down_not_up(self):
+        outcomes = up_outcomes()
+        outcomes["moltbook"] = {
+            "posts": [{"at": "2026-12-16", "status": "verification_failed"}],
+            "comments": {"made": 2, "by_status": {"failed": 2}}}
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(2, outcomes, up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "down")
+        self.assertIn("hidden", out["lanes"]["moltbook"]["evidence"])
+
+    def test_moltbook_follow_row_missing_fields_is_unknown(self):
+        outcomes = up_outcomes()
+        del outcomes["moltbook"]
+        outcomes["nothing_recorded"] = ["moltbook"]
+        jobs = up_jobs()
+        jobs[1] = {"job": "moltbook-follow", "last": "ok", "last_at": NOW,
+                   "failed": 0}
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(2, outcomes, jobs))
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["moltbook"]["status"], "unknown")
+        self.assertIn("runs", out["lanes"]["moltbook"]["evidence"])
+        self.assertEqual(self.open_calls(), [])
+
+    def test_an_incomplete_issue_search_opens_nothing(self):
+        self.x_down()
+        for answer in ({"status": "ok", "issues": [], "omitted": 3},
+                       {"status": "ok", "issues": [
+                           {"number": 1000 + i, "title": f"other {i}"}
+                           for i in range(100)]}):
+            self.set_answer("search", answer)
+            code, out, _ = self.run_tool()
+            self.assertEqual(code, 0, out)
+            self.assertEqual(self.open_calls(), [])
+            self.assertTrue(any("incomplete" in e for e in out["errors"]))
+
+    def test_a_non_timestamp_since_is_quarantined(self):
+        self.x_down()
+        self.state_dir.mkdir(parents=True)
+        (self.state_dir / "state.json").write_text(json.dumps(
+            {"lanes": {"receipts": {"phase": "down", "since": 17}}}))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(list(self.state_dir.glob("state.json.bad-*"))), 1)
+        self.assertEqual(out["opened"], [2901])
+
+    def test_an_unknown_run_resets_the_recovery_streak(self):
+        self.x_down()
+        self.run_tool()
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(2, up_outcomes(), up_jobs()))
+        self.run_tool()  # clean run 1
+        outcomes = up_outcomes()
+        del outcomes["x"]
+        outcomes["nothing_recorded"] = ["x"]  # silent, no refusal: unknown
+        self.set_pulse(pulse(1, outcomes, up_jobs()),
+                       pulse(2, up_outcomes(), up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "unknown")
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(2, up_outcomes(), up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "down",
+                         "one clear run after unknown is not recovery")
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
+
+    def test_ask_failed_retries_after_a_day(self):
+        self.x_down()
+        self.set_answer("open", {"status": "error",
+                                 "error": "daily cap reached"}, code=1)
+        for _ in range(3):
+            self.run_tool()
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
+        state = self.state()
+        state["lanes"]["x"]["last_attempt_at"] = "2026-12-15T11:00:00Z"
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.set_answer("open", {"status": "ok", "result": {"number": 2903}})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["opened"], [2903])
+
+    def test_an_older_episodes_ask_does_not_silence_a_fresh_outage(self):
+        self.x_down()
+        self.run_tool()
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(2, up_outcomes(), up_jobs()))
+        self.run_tool()
+        self.run_tool()  # recovered at NOW
+        self.x_down()
+        self.set_answer("search", {"status": "ok", "issues": [
+            {"number": 2877, "state": "open",
+             "created_at": "2026-12-09T12:00:00Z",
+             "title": "Needs a person: top up the X API credits "
+                      "(X silent since 2026-12-09)"}]})
+        self.set_answer("open", {"status": "ok", "result": {"number": 2904}})
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["opened"], [2904])
+
     def test_a_flap_is_not_a_recovery_and_opens_no_second_ask(self):
         self.x_down()
         self.run_tool()
         self.assertEqual(len(self.open_calls()), 1)
         # One clean run: a probe cleared the pause.
         self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
-                       pulse(3, up_outcomes(), up_jobs()))
+                       pulse(2, up_outcomes(), up_jobs()))
         code, out, _ = self.run_tool()
         self.assertEqual(out["lanes"]["x"]["status"], "down")
         self.assertEqual(out["lanes"]["x"]["issue"], 2901)
@@ -355,7 +457,7 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(len(self.open_calls()), 1)
         # Two clean runs in a row: recovered, and a fresh outage asks again.
         self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
-                       pulse(3, up_outcomes(), up_jobs()))
+                       pulse(2, up_outcomes(), up_jobs()))
         self.run_tool()
         code, out, _ = self.run_tool()
         self.assertEqual(out["lanes"]["x"]["status"], "up")

@@ -892,15 +892,19 @@ hourly as `bin/box outage-asks`) judges those three lanes from pulse and
 opens one issue per outage, with the person's exact fix in the title:
 `Needs a person: top up the X API credits (X silent since …)` when no X
 post or reply has landed for 24 hours and a refusal carrying `x_paused`
-or `402` reached pulse; `Needs a person: find the secrets/ key my
+or `402` reached pulse (X silence with no such refusal is `unknown`,
+because a normal `x_paused` refusal never reaches the fields pulse
+carries and `bin/` is frozen); `Needs a person: find the secrets/ key my
 receipts match (see #1046)` when `teeny.receipts` has no ok run and at
 least 2 errors in 24 hours; and `Needs a person: run hands/moltbook
-unlock` when no Moltbook post or comment has landed for 48 hours while
-the follow side still lands, which is a write lock, not a quiet day. A
-lane pulse cannot judge is `unknown` and opens nothing. Before opening,
-the tool searches the open issues for the lane's fixed title prefix and
-adopts an ask that already exists, so there is never more than one open
-ask per lane; it never closes one. A lane counts as recovered only after
+unlock` when no accepted Moltbook post or comment has landed for
+48 hours while the follow side still lands, which is a write lock, not
+a quiet day. A lane pulse cannot judge is `unknown` and opens nothing.
+Before opening, the tool searches the open issues for the lane's fixed
+title prefix and adopts an ask that already exists for this outage, so
+there is never more than one open ask per lane; an incomplete search
+(the 100-issue page or broker-clipped rows) opens nothing, and it never
+closes an ask. A lane counts as recovered only after
 2 consecutive clean runs, because the X pause flaps. Each run writes its
 result to `state/home/work/outage-asks.json`, the copy the mind reads:
 per lane, `status` (`down`, `up` or `unknown`), `since`, `evidence`, the

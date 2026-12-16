@@ -20,7 +20,7 @@ What I read, confirmed in bin/lib/pulse.py and bin/lib/evolve_evidence.py
 (the builder checked the schema before naming these fields):
 
 - `"$TEENY_CLI" pulse '{"days": 1}'` for the 24-hour lanes and
-  `pulse '{"days": 3}'` for Moltbook's 48 hours. Pulse carries `at`,
+  `pulse '{"days": 2}'` for Moltbook's 48 hours. Pulse carries `at`,
   `since`, `days`, `jobs`, `outcomes` and `audience`.
 - x: `outcomes.x.posts.made` + `outcomes.x.replies.made` in the 1-day
   window (no `outcomes.x`, with "x" in `outcomes.nothing_recorded`,
@@ -28,32 +28,48 @@ What I read, confirmed in bin/lib/pulse.py and bin/lib/evolve_evidence.py
   text reached pulse: `outcomes.failing[].last_error` (bin/act
   playbooks) and the tick job's `last_beat_error` in `jobs`. A refusal
   containing `x_paused` or `402` there, with nothing landed for
-  24 hours, is the lane down. Silence with no such refusal is up.
+  24 hours, is the lane down. Silence with no such refusal is
+  `unknown`, not up: a normal `x_paused` refusal is recorded ok=true
+  by bin/act and as a deferred result by tick, so pulse (frozen in
+  `bin/`) does not carry it, and a quiet day cannot be told from a
+  credit wall. The refusal text itself is never quoted into an ask.
 - receipts: the `jobs` row with `job` = "receipts" (`teeny.receipts`):
   `runs` and `failed` in the 1-day window, `last` and `last_at`. No ok
   run (`runs` == `failed`) and at least 2 failed runs is the lane down.
-- moltbook: `outcomes.moltbook.posts` and
-  `outcomes.moltbook.comments.made` in the 3-day window (no
-  `outcomes.moltbook`, with "moltbook" in `outcomes.nothing_recorded`,
-  means no post or comment landed), plus the `jobs` row with `job` =
+- moltbook: `outcomes.moltbook.posts[].status` and
+  `outcomes.moltbook.comments.by_status` in the 2-day (48-hour) window
+  (no `outcomes.moltbook`, with "moltbook" in
+  `outcomes.nothing_recorded`, means no post or comment landed). Only
+  `posted`/`verified` rows count as landed; a challenge-failed or
+  unanswered row is hidden from readers. Pulse shows at most 8 post
+  rows and carries no full post count, so 8 shown rows with none
+  accepted is `unknown`. Plus the `jobs` row with `job` =
   "moltbook-follow": its `last`/`last_at`/`runs`/`failed` are the only
   pulse sign that a follow-side job still lands while writes do not.
   Pulse carries no upvote or follow landing of mine, so that job row is
-  a proxy, and I say so in the evidence. No post or comment and no such
-  sign is a quiet day, not a lock: up.
+  a proxy (a successful run may follow nobody), and I say so in the
+  evidence; a row missing any of those fields is `unknown`. No accepted
+  or hidden write and no such sign is a quiet day, not a lock: up.
 
 A lane whose field pulse does not carry is `unknown`: I name the missing
 field in its evidence, open nothing for it, and still judge the others.
 
 Before opening an ask I search my open issues for the lane's fixed title
 prefix, so there is never more than one open ask per lane, and an ask
-that already exists is adopted instead of duplicated. (`"$TEENY_CLI" call`
+that already exists for this outage episode is adopted instead of
+duplicated; an ask created before the lane last recovered belongs to an
+older episode and does not silence a fresh outage. (`"$TEENY_CLI" call`
 only reaches Moltbook reads, evals/services.toml, so the search is
 `"$TEENY_CLI" gh issues`; the ask itself is
 `"$TEENY_CLI" do '{"do": "open_issue", ...}'`, whose daily cap also
-bounds this tool to at most 3 asks a day.) An ask is never opened blind
-after a failed search. After 3 failed open attempts in one outage I
-move the lane to `ask_failed` and stop trying until it recovers.
+bounds this tool to at most 3 asks a day.) The search reads at most 100
+open issues with no pagination, and the broker may clip rows and report
+`omitted`; a non-match in such an incomplete answer is not absence, so
+an ask is never opened blind after a failed or incomplete search. After
+3 failed open attempts in one outage I move the lane to `ask_failed`
+and retry only after 24 hours, when a spent daily cap has reset. State
+is saved after each lane, so a run stopped at the box deadline keeps
+the attempts and clean-run counts it already earned.
 
 I write only my state folder (`state/box/tools/outage-asks/`, my working
 folder in the box: `state.json` and `lock`) and
@@ -250,11 +266,15 @@ def judge_x(pulse):
     for where, text in refusals:
         if "x_paused" in text or "402" in text:
             since = parse_time(pulse.get("since"))
+            # Name the source, never quote the diagnostic text into an ask.
             return True, (f"no X post or reply landed in the last 24 hours and "
-                          f"{where} carries a refusal: {text[:160]}"), since
-    return False, ("no X post or reply landed in the last 24 hours, and no "
-                   "x_paused/402 refusal in outcomes.failing last_error or the "
-                   "tick job's last_beat_error: a quiet day, not a credit wall"), None
+                          f"{where} carries an x_paused/402 refusal"), since
+    return None, ("no X post or reply landed in the last 24 hours, and pulse "
+                  "carries no x_paused/402 refusal in outcomes.failing "
+                  "last_error or the tick job's last_beat_error; a normal "
+                  "x_paused refusal never reaches those fields (bin/ is "
+                  "frozen), so a quiet day cannot be told from a credit "
+                  "wall"), None
 
 
 def judge_receipts(pulse):
@@ -285,52 +305,92 @@ def judge_moltbook(pulse, now):
         return None, "pulse has no outcomes, so I cannot tell what landed " \
                      "on Moltbook", None
     moltbook = outcomes.get("moltbook")
+    accepted = hidden = 0
+    posts_shown = 0
     if moltbook is None:
         if not _nothing_recorded(outcomes, "moltbook"):
             return None, "pulse outcomes has no moltbook and does not name it " \
                          "in nothing_recorded", None
-        writes = 0
     elif isinstance(moltbook, dict):
         posts = moltbook.get("posts")
         comments = moltbook.get("comments") if isinstance(
             moltbook.get("comments"), dict) else {}
-        if not isinstance(posts, list) or not _is_count(comments.get("made")):
-            return None, "pulse outcomes.moltbook lacks posts/comments.made", None
-        writes = len(posts) + comments["made"]
+        by_status = comments.get("by_status")
+        if not isinstance(posts, list) or not isinstance(by_status, dict):
+            return None, ("pulse outcomes.moltbook lacks posts/"
+                          "comments.by_status"), None
+        posts_shown = len(posts)
+        for row in posts:
+            status = row.get("status") if isinstance(row, dict) else None
+            if not isinstance(status, str):
+                return None, "pulse outcomes.moltbook.posts lacks a status", None
+            if status in ("posted", "verified"):
+                accepted += 1
+            else:
+                hidden += 1
+        for status, count in by_status.items():
+            if not _is_count(count):
+                return None, ("pulse outcomes.moltbook.comments.by_status "
+                              "lacks usable counts"), None
+            if status in ("posted", "verified"):
+                accepted += count
+            else:
+                hidden += count
     else:
         return None, "pulse outcomes.moltbook is not an object", None
-    if writes:
-        return False, (f"{writes} Moltbook post(s)/comment(s) landed in the "
-                       f"pulse window"), None
-    # No write landed in 3 days, so none in 48 hours either. A lock is
-    # writes failing while the follow side still lands; pulse's only sign
-    # of that side is the moltbook-follow job row.
+    if accepted:
+        return False, (f"{accepted} accepted Moltbook post(s)/comment(s) "
+                       f"landed in the last 48 hours"), None
+    if posts_shown >= 8:
+        # Pulse shows at most 8 post rows and no full count; an accepted
+        # post may sit beyond the shown rows.
+        return None, ("pulse shows 8 Moltbook post rows, none accepted, "
+                      "and carries no full post count, so an accepted "
+                      "post may be beyond the shown rows"), None
+    if hidden:
+        since = parse_time(pulse.get("since"))
+        return True, (f"no accepted Moltbook post or comment landed in the "
+                      f"last 48 hours, and {hidden} write(s) are hidden "
+                      f"(challenge failed or unanswered): writes are not "
+                      f"landing"), since
+    # Nothing landed at all in 48 hours. A lock is writes failing while
+    # the follow side still lands; pulse's only sign of that side is the
+    # moltbook-follow job row, a proxy: a successful run may follow
+    # nobody, which the evidence says.
     if not isinstance(pulse.get("jobs"), list):
         return None, "pulse has no jobs, so I cannot read the moltbook-follow " \
                      "job that tells a lock from a quiet day", None
     row = _job_row(pulse, "moltbook-follow")
     if row is None:
         return None, "pulse jobs has no single moltbook-follow row", None
+    missing = [k for k in ("last", "last_at", "runs", "failed")
+               if row.get(k) is None]
+    if missing or not (_is_count(row.get("runs"))
+                       and _is_count(row.get("failed"))):
+        return None, ("pulse jobs moltbook-follow row lacks "
+                      + "/".join(missing or ["usable runs/failed counts"])), None
     last_at = parse_time(row.get("last_at"))
-    follow_landed = (
-        row.get("last") not in (None, "error") and last_at is not None
-        and now - last_at <= dt.timedelta(hours=48)
-        and _is_count(row.get("runs")) and _is_count(row.get("failed"))
-        and row["runs"] > row["failed"])
+    if last_at is None:
+        return None, "pulse jobs moltbook-follow row lacks a usable last_at", None
+    follow_landed = (row["last"] != "error"
+                     and now - last_at <= dt.timedelta(hours=48)
+                     and row["runs"] > row["failed"])
     if follow_landed:
         since = parse_time(pulse.get("since"))
-        return True, (f"no Moltbook post or comment landed in the pulse "
-                      f"window, while the moltbook-follow job last landed ok "
+        return True, (f"no Moltbook post or comment landed in the last 48 "
+                      f"hours, while the moltbook-follow job last ran ok "
                       f"at {row.get('last_at')} ({row['runs']} run(s), "
-                      f"{row['failed']} failed): writes locked, reads working"), since
-    return False, ("no Moltbook post or comment landed in the pulse window "
-                   "and no moltbook-follow landing in 48 hours either: a "
-                   "quiet day, not a lock"), None
+                      f"{row['failed']} failed); pulse carries no actual "
+                      f"follow landing, so that job row is only a proxy "
+                      f"that the follow side still works"), since
+    return False, ("no Moltbook post or comment landed in the last 48 "
+                   "hours and no moltbook-follow landing in 48 hours "
+                   "either: a quiet day, not a lock"), None
 
 
 # --- asking ------------------------------------------------------------------
 
-def search_open_ask(lane):
+def search_open_ask(lane, not_before=None):
     """The number of an already-open ask for LANE, or None. Raises
     SearchFailed: an ask is never opened blind after a failed search."""
     try:
@@ -362,7 +422,16 @@ def search_open_ask(lane):
                 and row["title"].startswith(prefix)
                 and _is_count(row.get("number")) and row["number"] > 0
                 and row.get("state", "open") == "open"):
+            created = parse_time(row.get("created_at"))
+            if not_before is not None and created is not None \
+                    and created < not_before:
+                continue  # an older episode's ask, never closed by me
             return row["number"]
+    omitted = answer.get("omitted")
+    if (_is_count(omitted) and omitted > 0) or len(rows) >= 100:
+        raise SearchFailed(
+            "issue search answer is incomplete (100-row page or broker-"
+            "clipped rows), so no match does not prove no ask exists")
     return None
 
 
@@ -419,7 +488,7 @@ def work_path():
 
 def fresh_lane():
     return {"phase": "up", "since": None, "issue": None, "attempts": 0,
-            "clean_runs": 0, "recovered_at": None}
+            "clean_runs": 0, "recovered_at": None, "last_attempt_at": None}
 
 
 def load_state(path, dry_run, now, errors):
@@ -455,6 +524,9 @@ def load_state(path, dry_run, now, errors):
             if merged["issue"] is not None and not (
                     _is_count(merged["issue"]) and merged["issue"] > 0):
                 raise ValueError(f"{lane} issue is not a number")
+            for key in ("since", "recovered_at", "last_attempt_at"):
+                if merged[key] is not None and parse_time(merged[key]) is None:
+                    raise ValueError(f"{lane} {key} is not a timestamp")
             out[lane] = merged
         return out
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
@@ -509,7 +581,7 @@ def _run_locked(dry_run, folder):
     errors = []
     try:
         pulse_1d = read_pulse(1)
-        pulse_3d = read_pulse(3)
+        pulse_2d = read_pulse(2)
     except PulseFailed as exc:
         # Nothing opened, state unchanged.
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
@@ -518,7 +590,7 @@ def _run_locked(dry_run, folder):
     judged = {
         "x": judge_x(pulse_1d),
         "receipts": judge_receipts(pulse_1d),
-        "moltbook": judge_moltbook(pulse_3d, now),
+        "moltbook": judge_moltbook(pulse_2d, now),
     }
     state_path = os.path.join(folder, "state.json")
     lanes_state = load_state(state_path, dry_run, now, errors)
@@ -529,12 +601,20 @@ def _run_locked(dry_run, folder):
         verdict, evidence, since = judged[lane]
         state = lanes_state[lane]
         if verdict is None:
+            # An unknown observation breaks the recovery streak: recovery
+            # needs 2 consecutive clear runs.
+            state["clean_runs"] = 0
             status = "unknown"
         elif verdict:
             if state["phase"] in ("up", "recovered"):
                 state.update(phase="down", issue=None, attempts=0,
-                             clean_runs=0, recovered_at=None,
+                             clean_runs=0,
                              since=stamp(since) if since else stamp(now))
+            if state["phase"] == "ask_failed":
+                last_try = parse_time(state.get("last_attempt_at"))
+                if last_try is None or now - last_try >= dt.timedelta(hours=24):
+                    # A spent daily cap resets; try again once a day.
+                    state.update(phase="down", attempts=0)
             else:
                 state["clean_runs"] = 0
                 if state["phase"] == "recovered":
@@ -542,7 +622,7 @@ def _run_locked(dry_run, folder):
             status = "down"
             if state["phase"] == "down" and not dry_run:
                 try:
-                    adopted = search_open_ask(lane)
+                    adopted = search_open_ask(lane, parse_time(state.get("recovered_at")))
                 except SearchFailed as exc:
                     errors.append(f"{lane}: {exc}")
                     adopted = None
@@ -557,6 +637,7 @@ def _run_locked(dry_run, folder):
                             number = open_ask(lane, title, evidence)
                         except PulseFailed as exc:
                             state["attempts"] += 1
+                            state["last_attempt_at"] = stamp(now)
                             errors.append(f"{lane}: {exc}")
                             if state["attempts"] >= MAX_ATTEMPTS:
                                 state["phase"] = "ask_failed"
@@ -592,6 +673,15 @@ def _run_locked(dry_run, folder):
             "issue": state["issue"],
             "attempts": state["attempts"],
         }
+        if not dry_run:
+            # Save after each lane, so a box-deadline stop keeps the
+            # attempt and clean-run counts earned so far.
+            try:
+                write_json(state_path, {"lanes": lanes_state})
+            except OSError as exc:
+                print(json.dumps({"error": f"state could not be written: {exc}",
+                                  "opened": opened}), file=sys.stderr)
+                return 2
 
     result = {"ran_at": stamp(now), "lanes": out_lanes,
               "opened": opened, "errors": errors}
