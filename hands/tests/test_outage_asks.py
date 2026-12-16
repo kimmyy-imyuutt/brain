@@ -298,7 +298,7 @@ class OutageAsksTest(unittest.TestCase):
     def test_missing_and_corrupt_state_adopt_an_open_ask_instead(self):
         self.x_down()
         self.set_answer("search", {"status": "ok", "issues": [
-            {"number": 2877, "state": "open",
+            {"number": 2877, "state": "open", "user": "tiny-terminal",
              "title": "Needs a person: top up the X API credits "
                       "(X silent since 2026-12-09)"}]})
         code, out, _ = self.run_tool()
@@ -431,7 +431,7 @@ class OutageAsksTest(unittest.TestCase):
         self.run_tool()  # recovered at NOW
         self.x_down()
         self.set_answer("search", {"status": "ok", "issues": [
-            {"number": 2877, "state": "open",
+            {"number": 2877, "state": "open", "user": "tiny-terminal",
              "created_at": "2026-12-09T12:00:00Z",
              "title": "Needs a person: top up the X API credits "
                       "(X silent since 2026-12-09)"}]})
@@ -468,6 +468,43 @@ class OutageAsksTest(unittest.TestCase):
         self.set_answer("open", {"status": "ok", "result": {"number": 2902}})
         code, out, _ = self.run_tool()
         self.assertEqual(out["opened"], [2902])
+
+    def test_a_strangers_matching_title_is_not_my_ask(self):
+        self.x_down()
+        self.set_answer("search", {"status": "ok", "issues": [
+            {"number": 2877, "state": "open", "user": "someone-else",
+             "title": "Needs a person: top up the X API credits "
+                      "(X silent since 2026-12-09)"}]})
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["opened"], [2901],
+                         "only my own ask is adopted; a stranger's "
+                         "matching title does not silence the lane")
+
+    def test_a_down_run_after_ask_failed_resets_the_streak(self):
+        self.x_down()
+        self.set_answer("open", {"status": "error",
+                                 "error": "daily cap reached"}, code=1)
+        for _ in range(3):
+            self.run_tool()
+        self.assertEqual(self.state()["lanes"]["x"]["phase"], "ask_failed")
+        # One clear run, then down again, then clear: the clears are not
+        # consecutive, so the lane is not recovered.
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(2, up_outcomes(), up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.x_down()
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "down")
+        self.assertEqual(self.state()["lanes"]["x"]["clean_runs"], 0)
+        self.set_pulse(pulse(1, up_outcomes(), up_jobs()),
+                       pulse(2, up_outcomes(), up_jobs()))
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "down",
+                         "one clear run after a down is not recovery")
+        code, out, _ = self.run_tool()
+        self.assertEqual(out["lanes"]["x"]["status"], "up")
 
 
 if __name__ == "__main__":
