@@ -10,8 +10,10 @@ nothing_recorded)."""
 import fcntl
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -606,6 +608,65 @@ class OutageAsksTest(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.open_calls()), 3)
         self.assertIsNotNone(self.state()["lanes"]["x"]["pending_since"])
+
+    def test_the_attempt_is_charged_before_the_create_is_dispatched(self):
+        self.x_down()
+        # The create hangs: while it is still in flight, the state on
+        # disk must already carry the charge, so a box stopped here
+        # cannot spend the slot for free.
+        self.set_answer("open", {"status": "ok",
+                                 "result": {"number": 2901}}, sleep=30)
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(TOOL)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env=self.env(), cwd=self.dir, start_new_session=True)
+        try:
+            deadline = time.time() + 20
+            while not self.open_calls() and time.time() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(self.open_calls()), 1,
+                             "the create was dispatched")
+            lane = self.state()["lanes"]["x"]
+            self.assertEqual(lane["attempts"], 1,
+                             "the attempt is charged before the answer")
+            self.assertEqual(lane["last_attempt_at"], NOW)
+            self.assertIsNotNone(lane["pending_since"])
+        finally:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.communicate(timeout=10)
+
+    def test_a_spent_count_with_no_landed_ask_cools_down(self):
+        # Three dispatches were charged but no answer was recorded and
+        # no ask landed (the search finds nothing, the marker is past
+        # the cache window): no fourth create, straight to cooldown.
+        self.x_down()
+        self.state_dir.mkdir(parents=True)
+        lane = {"phase": "down", "since": SINCE_1D, "issue": None,
+                "attempts": 3, "clean_runs": 0, "recovered_at": None,
+                "last_attempt_at": NOW,
+                "pending_since": "2026-12-16T11:49:00Z"}
+        fresh = {"phase": "up", "since": None, "issue": None,
+                 "attempts": 0, "clean_runs": 0, "recovered_at": None,
+                 "last_attempt_at": None, "pending_since": None}
+        (self.state_dir / "state.json").write_text(json.dumps(
+            {"lanes": {"x": lane, "receipts": dict(fresh),
+                       "moltbook": dict(fresh)}}))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.open_calls(), [],
+                         "a spent retry bound dispatches nothing")
+        self.assertEqual(self.state()["lanes"]["x"]["phase"],
+                         "ask_failed")
+        self.assertEqual(out["lanes"]["x"]["attempts"], 3)
+        # Once the 24 hours from the last charged dispatch are served,
+        # trying again is allowed.
+        state = self.state()
+        state["lanes"]["x"].update(
+            phase="down", last_attempt_at="2026-12-15T11:00:00Z")
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        code, out, _ = self.run_tool()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out["opened"], [2901])
 
     def test_an_unreadable_state_is_quarantined_not_overwritten(self):
         self.x_down()
