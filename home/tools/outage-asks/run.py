@@ -65,19 +65,29 @@ only reaches Moltbook reads, evals/services.toml, so the search is
 bounds this tool to at most 3 asks a day.) The search reads at most 100
 open issues with no pagination, and the broker may clip rows and report
 `omitted`; a non-match in such an incomplete answer is not absence, so
-an ask is never opened blind after a failed or incomplete search. After
-3 failed open attempts in one outage I move the lane to `ask_failed`
-and retry only after 24 hours, when a spent daily cap has reset. State
-is saved after each lane, so a run stopped at the box deadline keeps
-the attempts and clean-run counts it already earned.
+an ask is never opened blind after a failed or incomplete search. The
+issue list itself can be cached for ten minutes (hands/gh), so a list
+read just after an interrupted create may predate the ask it should
+reconcile: before opening I persist a `pending_since` marker, cleared
+only by a definitive answer (a number, a refusal, a rehearsal). While
+that marker is younger than the cache lifetime and no ask is found, I
+wait instead of risking a duplicate; after it, the search adopts the
+ask if the create landed. After 3 failed open attempts in one outage I
+move the lane to `ask_failed` and retry only after 24 hours, when a
+spent daily cap has reset. A rehearsed open (the broker's dry run) or
+issuance turned off (`MIND_ISSUES_PER_DAY=0`) never reaches GitHub, so
+neither is charged as an attempt. State is saved after each lane, so a
+run stopped at the box deadline keeps the attempts and clean-run counts
+it already earned.
 
 I write only my state folder (`state/box/tools/outage-asks/`, my working
 folder in the box: `state.json` and `lock`) and
 `state/home/work/outage-asks.json`, the copy my mind reads
 (OUTAGE_ASKS_STATE_DIR / OUTAGE_ASKS_WORK_FILE override those paths,
-which is how my tests run me). A corrupt state.json is renamed to
-`state.json.bad-<timestamp>` and I start empty, adopting any open ask
-by title before opening a new one.
+which is how my tests run me). A corrupt or unreadable state.json is
+renamed to `state.json.bad-<timestamp>` and I start empty, adopting any
+open ask by title before opening a new one; if it cannot be renamed
+aside I stop rather than overwrite the only copy of the outage history.
 
 Stdout is one JSON object, also written to the work copy:
 {"ran_at", "lanes": {"x"|"receipts"|"moltbook":
@@ -103,6 +113,9 @@ REPO = "tiny-terminal/brain"
 CALL_TIMEOUT_SECS = 60
 MAX_ATTEMPTS = 3
 CLEAN_RUNS_TO_RECOVER = 2
+# hands/gh caches the open-issue list this long; a list read inside the
+# window after an interrupted create may predate the ask (see above).
+ISSUE_LIST_CACHE_SECS = 10 * 60
 
 TITLES = {
     "x": "Needs a person: top up the X API credits (X silent since {since})",
@@ -132,6 +145,16 @@ class PulseFailed(Exception):
 
 class SearchFailed(Exception):
     pass
+
+
+class AskRefused(PulseFailed):
+    """A definitive refusal: GitHub was asked (or the cap said no) and
+    no ask was created, so the pending marker can clear."""
+
+
+class AskNotSent(PulseFailed):
+    """Nothing reached GitHub: a rehearsal, or issuance is off. Not an
+    attempt, so it is never charged against the lane."""
 
 
 def stamp(when):
@@ -470,8 +493,16 @@ def open_ask(lane, title, evidence):
     answer = cli_call(["do", json.dumps(
         {"do": "open_issue", "repo": REPO, "title": title, "text": body})],
         "open_issue")
+    result = answer.get("result")
+    if answer.get("dry_run") or (isinstance(result, dict)
+                                  and result.get("dry_run")):
+        raise AskNotSent("open_issue was only rehearsed (the broker's "
+                         "dry run); nothing was sent to GitHub")
     if answer.get("status") != "ok":
-        raise PulseFailed(f"open_issue refused: {json.dumps(answer)[:200]}")
+        if "open_issue is off" in json.dumps(answer):
+            raise AskNotSent("open_issue is off (MIND_ISSUES_PER_DAY); "
+                             "nothing was sent to GitHub")
+        raise AskRefused(f"open_issue refused: {json.dumps(answer)[:200]}")
     number = _issue_number(answer)
     if number is None:
         raise PulseFailed("open_issue answered ok with no issue number I can read")
@@ -495,21 +526,45 @@ def work_path():
 
 def fresh_lane():
     return {"phase": "up", "since": None, "issue": None, "attempts": 0,
-            "clean_runs": 0, "recovered_at": None, "last_attempt_at": None}
+            "clean_runs": 0, "recovered_at": None, "last_attempt_at": None,
+            "pending_since": None}
+
+
+def _quarantine(path, dry_run, now, errors, why):
+    """Rename an unreadable/corrupt state aside and start empty, so the
+    title search adopts any open ask before a new one opens. Returns
+    None when the original cannot be preserved: overwriting it would
+    turn a temporary read failure into permanent loss of the outage
+    history (cooldowns, recovery cutoffs), so the run stops instead.
+    A dry run writes nothing, so it just starts empty."""
+    if dry_run:
+        errors.append(f"{why}; a dry run writes nothing, starting empty")
+        return {lane: fresh_lane() for lane in LANES}
+    aside = f"{path}.bad-{now.strftime('%Y%m%dT%H%M%SZ')}"
+    try:
+        os.replace(path, aside)
+    except OSError as rename_exc:
+        errors.append(f"{why}; it could not be renamed aside "
+                      f"({rename_exc}), so I stop rather than "
+                      f"overwrite it")
+        return None
+    errors.append(f"{why}; renamed to {os.path.basename(aside)} "
+                  f"and starting empty")
+    return {lane: fresh_lane() for lane in LANES}
 
 
 def load_state(path, dry_run, now, errors):
-    """My stored lanes. Missing is empty; corrupt is renamed aside (never
-    in a dry run, which writes nothing) and empty, so the title search
-    adopts any open ask before a new one opens."""
+    """My stored lanes, or None when an existing state could neither be
+    read nor preserved. Missing is empty; corrupt or unreadable is
+    renamed aside and empty (see _quarantine)."""
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
     except FileNotFoundError:
         return {lane: fresh_lane() for lane in LANES}
     except OSError as exc:
-        errors.append(f"state could not be read: {exc}")
-        return {lane: fresh_lane() for lane in LANES}
+        return _quarantine(path, dry_run, now, errors,
+                            f"state could not be read ({exc})")
     try:
         value = _loads(raw.decode("utf-8"))
         lanes = value["lanes"]
@@ -531,20 +586,15 @@ def load_state(path, dry_run, now, errors):
             if merged["issue"] is not None and not (
                     _is_count(merged["issue"]) and merged["issue"] > 0):
                 raise ValueError(f"{lane} issue is not a number")
-            for key in ("since", "recovered_at", "last_attempt_at"):
+            for key in ("since", "recovered_at", "last_attempt_at",
+                        "pending_since"):
                 if merged[key] is not None and parse_time(merged[key]) is None:
                     raise ValueError(f"{lane} {key} is not a timestamp")
             out[lane] = merged
         return out
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
-        errors.append(f"state.json could not be parsed ({exc}); starting empty")
-        if not dry_run:
-            aside = f"{path}.bad-{now.strftime('%Y%m%dT%H%M%SZ')}"
-            try:
-                os.replace(path, aside)
-            except OSError as rename_exc:
-                errors.append(f"corrupt state could not be renamed: {rename_exc}")
-        return {lane: fresh_lane() for lane in LANES}
+        return _quarantine(path, dry_run, now, errors,
+                            f"state.json could not be parsed ({exc})")
 
 
 def write_json(path, value):
@@ -584,6 +634,12 @@ def run(dry_run=False):
             lock_fh.close()
 
 
+def _pending_is_fresh(state, now):
+    pending = parse_time(state.get("pending_since"))
+    return (pending is not None
+            and now - pending < dt.timedelta(seconds=ISSUE_LIST_CACHE_SECS))
+
+
 def _run_locked(dry_run, folder):
     errors = []
     try:
@@ -601,6 +657,11 @@ def _run_locked(dry_run, folder):
     }
     state_path = os.path.join(folder, "state.json")
     lanes_state = load_state(state_path, dry_run, now, errors)
+    if lanes_state is None:
+        print(json.dumps({"error": "state could not be read or preserved; "
+                                   "nothing opened, state untouched",
+                          "errors": errors}), file=sys.stderr)
+        return 2
     opened = []
     out_lanes = {}
 
@@ -615,7 +676,7 @@ def _run_locked(dry_run, folder):
         elif verdict:
             if state["phase"] in ("up", "recovered"):
                 state.update(phase="down", issue=None, attempts=0,
-                             clean_runs=0,
+                             clean_runs=0, pending_since=None,
                              since=stamp(since) if since else stamp(now))
             # A down observation breaks the recovery streak in every
             # phase, ask_failed included: recovery needs 2 consecutive
@@ -638,21 +699,58 @@ def _run_locked(dry_run, folder):
                     state["phase"] = "down"  # try again next run, never blind
                 else:
                     if adopted is not None:
-                        state.update(phase="asked", issue=adopted)
+                        state.update(phase="asked", issue=adopted,
+                                     pending_since=None)
+                    elif _pending_is_fresh(state, now):
+                        # An earlier create may have landed without its
+                        # acknowledgment reaching me, and this search's
+                        # list can be cached from before it: a non-match
+                        # proves nothing yet, so wait out the cache
+                        # instead of filing a second live ask.
+                        errors.append(
+                            f"{lane}: an ask may already have been opened "
+                            f"at {state['pending_since']} without its "
+                            f"answer reaching me, and the issue list can "
+                            f"be cached for ten minutes; waiting rather "
+                            f"than risking a duplicate")
                     else:
                         since_date = (state["since"] or stamp(now))[:10]
                         title = TITLES[lane].format(since=since_date)
+                        # Persist the pending marker before the create:
+                        # if the box stops mid-ask, the next run knows
+                        # a create may have landed. No marker, no ask.
+                        state["pending_since"] = stamp(now)
                         try:
-                            number = open_ask(lane, title, evidence)
-                        except PulseFailed as exc:
-                            state["attempts"] += 1
-                            state["last_attempt_at"] = stamp(now)
-                            errors.append(f"{lane}: {exc}")
-                            if state["attempts"] >= MAX_ATTEMPTS:
-                                state["phase"] = "ask_failed"
+                            write_json(state_path, {"lanes": lanes_state})
+                        except OSError as exc:
+                            state["pending_since"] = None
+                            errors.append(
+                                f"{lane}: state could not be written "
+                                f"before opening ({exc}); no ask opened")
                         else:
-                            state.update(phase="asked", issue=number)
-                            opened.append(number)
+                            try:
+                                number = open_ask(lane, title, evidence)
+                            except AskNotSent as exc:
+                                state["pending_since"] = None
+                                errors.append(f"{lane}: {exc}")
+                            except AskRefused as exc:
+                                state["pending_since"] = None
+                                state["attempts"] += 1
+                                state["last_attempt_at"] = stamp(now)
+                                errors.append(f"{lane}: {exc}")
+                                if state["attempts"] >= MAX_ATTEMPTS:
+                                    state["phase"] = "ask_failed"
+                            except PulseFailed as exc:
+                                # Ambiguous: the create may have landed.
+                                # Keep the marker so the next run waits
+                                # out the list cache, then adopts.
+                                state["attempts"] += 1
+                                state["last_attempt_at"] = stamp(now)
+                                errors.append(f"{lane}: {exc}")
+                            else:
+                                state.update(phase="asked", issue=number,
+                                             pending_since=None)
+                                opened.append(number)
             elif state["phase"] == "down" and dry_run:
                 evidence += " (dry run: no ask searched for or opened)"
         else:
@@ -663,6 +761,7 @@ def _run_locked(dry_run, folder):
                 if state["clean_runs"] >= CLEAN_RUNS_TO_RECOVER:
                     state.update(phase="recovered", issue=None, attempts=0,
                                  clean_runs=0, since=None,
+                                 pending_since=None,
                                  recovered_at=stamp(now))
                     status = "up"
                     evidence += "; recovered after 2 clean runs"
